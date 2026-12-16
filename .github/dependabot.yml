@@ -67,7 +67,13 @@ updates:
       actions-all:
         patterns:
           - "*"
-          
+
+    # StartOS canonical reusable workflows (build.yml, tagAndRelease.yml,
+    # release.yml, syncNext.yml) must stay on @master per Start9 upstream policy.
+    ignore:
+      - dependency-name: "Start9Labs/start-technologies"
+      - dependency-name: "Start9Labs/start-technologies/*"
+
     labels:
       - "dependencies"
       - "github-actions"

@@ -1,4 +1,5 @@
 import { isIPv4 } from 'node:net'
+import { utils } from '@start9labs/start-sdk'
 import { sdk } from './sdk'
 import { current } from './versions/current'
 
@@ -13,36 +14,47 @@ export const TOR_SOCKS_HOST_ID = 'socks'
 export const TOR_SOCKS_PORT = 9050
 
 /**
- * The bridge address of the Tor service's SOCKS5 proxy (`10.0.3.1:9050`).
+ * The port of the Tor service's SOCKS5 proxy on the bridge.
  * `<package>.startos` names (and StartOS 0.3's `tor.embassy`) are not
- * supported; dependents dial this address. 9050 is the one external port
+ * supported; dependents dial the bridge. 9050 is the one external port
  * StartOS guarantees, so with it as the fallback the value never changes when
  * Tor is installed or removed: `.const()` restarts main only if Tor's binding
  * moves. See "The Tor exception: always-on flags" in
  * https://docs.start9.com/packaging/0.4.0.x/service-to-service.html
  */
-export function torSocksAddress(effects: Effects) {
-  return sdk.host.getBridgeAddress(effects, {
-    packageId: 'tor',
-    hostId: TOR_SOCKS_HOST_ID,
-    internalPort: TOR_SOCKS_PORT,
-    fallbackPort: TOR_SOCKS_PORT,
-  })
+export function torSocksPort(effects: Effects) {
+  return utils.Watchable.combine(
+    effects,
+    [
+      sdk.host.getBridgeAddress(effects, {
+        packageId: 'tor',
+        hostId: TOR_SOCKS_HOST_ID,
+        internalPort: TOR_SOCKS_PORT,
+        fallbackPort: TOR_SOCKS_PORT,
+      }),
+    ],
+    ([address]) => address && new URL(`socks5://${address}`).port,
+  )
 }
 
 /**
- * torSocksAddress as main reads it: `.const()`, so main re-runs if the
- * address changes. If the first read fails, null (bridgeEnv then leaves the
- * proxy out and Tor-routed NWC connections are refused) instead of failing
- * all of main; main is not re-run when the address becomes readable later.
+ * The Tor proxy address as main reads it: the OS IP and torSocksPort, since
+ * bridge.py dials an IP literal and the bridge address can be the
+ * `startos.internal` hostname. `.const()`, so main re-runs if the port
+ * changes. If the first read fails, null (bridgeEnv then leaves the proxy out
+ * and Tor-routed NWC connections are refused) instead of failing all of main;
+ * main is not re-run when the address becomes readable later.
  */
-export function readTorSocksAddress(effects: Effects): Promise<string | null> {
-  return torSocksAddress(effects)
-    .const()
-    .catch((e: unknown) => {
-      console.warn(`TunnelSats: Tor SOCKS address unavailable: ${String(e)}`)
-      return null
-    })
+export async function readTorSocksAddress(
+  effects: Effects,
+): Promise<string | null> {
+  try {
+    const port = await torSocksPort(effects).const()
+    return port && `${await sdk.getOsIp(effects)}:${port}`
+  } catch (e) {
+    console.warn(`TunnelSats: Tor SOCKS address unavailable: ${String(e)}`)
+    return null
+  }
 }
 
 /**
@@ -53,7 +65,7 @@ export function readTorSocksAddress(effects: Effects): Promise<string | null> {
  * PACKAGE_VERSION: bridge.py's User-Agent version, so both runtimes report the
  * version of this package build (version.json stays its fallback).
  *
- * TOR_SOCKS_HOST, TOR_SOCKS_PORT: the Tor proxy address from torSocksAddress,
+ * TOR_SOCKS_HOST, TOR_SOCKS_PORT: the Tor proxy address from readTorSocksAddress,
  * which Tor-routed NWC relay connections dial. Left out unless it is
  * `<IPv4>:<port>`; bridge.py then refuses those connections instead of
  * dialling anything else.

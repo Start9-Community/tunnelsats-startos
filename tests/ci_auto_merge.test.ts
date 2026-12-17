@@ -35,6 +35,22 @@ function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value))
 }
 
+function deriveSdkVersions(basePkg: {
+  dependencies?: Record<string, string>
+}) {
+  const current = String(basePkg.dependencies?.['@start9labs/start-sdk'] ?? '')
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(current)
+  assert.ok(match, `Expected semver @start9labs/start-sdk in package.json, got "${current}"`)
+  const major = Number.parseInt(match[1], 10)
+  const minor = Number.parseInt(match[2], 10)
+  return {
+    current,
+    major,
+    nextMinor: `${major}.${minor + 1}.0`,
+    nextMajor: `${major + 1}.0.0`,
+  }
+}
+
 test('Dependabot Configuration - structured AST validation & StartOS upstream ignores', () => {
   const dependabotPath = path.join(REPO_ROOT, '.github', 'dependabot.yml')
   assert.ok(fs.existsSync(dependabotPath), 'dependabot.yml must exist')
@@ -417,11 +433,13 @@ test('Hardening Gate (real production evaluator) - allows eligible minor/patch, 
   })
   assert.strictEqual(patchOk.eligible, true)
 
-  // 3. Legitimate SDK minor update (mirrors PR #167: 4.1.0 -> 4.2.0)
+  // 3. Legitimate SDK minor update within the current major (mirrors PR #167)
+  const sdkVersions = deriveSdkVersions(basePackageJson)
   const minorPkg = clone(basePackageJson)
-  minorPkg.dependencies['@start9labs/start-sdk'] = '4.2.0'
+  minorPkg.dependencies['@start9labs/start-sdk'] = sdkVersions.nextMinor
   const minorLock = clone(basePackageLock)
-  minorLock.packages['node_modules/@start9labs/start-sdk'].version = '4.2.0'
+  minorLock.packages['node_modules/@start9labs/start-sdk'].version =
+    sdkVersions.nextMinor
   const minorOk = evaluateDependabotPr({
     repository: ALLOWED_REPOSITORY,
     headRepository: ALLOWED_REPOSITORY,
@@ -460,13 +478,14 @@ test('Hardening Gate (real production evaluator) - allows eligible minor/patch, 
 
 test('Hardening Gate (real production evaluator) - blocks PR #177 cross-major companion jump and PR #178 SDK major bump', () => {
   const { basePackageJson, basePackageLock } = loadBaseFixtures()
+  const sdkVersions = deriveSdkVersions(basePackageJson)
 
-  // Exact PR #177 scenario: companion #next commits jump to @start9labs/start-sdk 5.0.1 while root pins 4.1.0
+  // PR #177 scenario: companion #next commits jump to next SDK major while root pins current major
   const pr177Lock = clone(basePackageLock)
   for (const comp of ['cln-startos', 'eclair-startos', 'lnd-startos']) {
     pr177Lock.packages[`node_modules/${comp}`].dependencies[
       '@start9labs/start-sdk'
-    ] = '5.0.1'
+    ] = sdkVersions.nextMajor
   }
   const pr177Result = evaluateDependabotPr({
     repository: ALLOWED_REPOSITORY,
@@ -488,15 +507,16 @@ test('Hardening Gate (real production evaluator) - blocks PR #177 cross-major co
   assert.ok(
     pr177Result.reasons.some(
       (r: string) =>
-        r.includes('lnd-startos (5.0.1)') && r.includes('major 4.x'),
+        r.includes(`lnd-startos (${sdkVersions.nextMajor})`) &&
+        r.includes(`major ${sdkVersions.major}.x`),
     ),
   )
 
-  // Transitive companion drift: even if only tor-startos jumps to SDK 5.0.1, block it
+  // Transitive companion drift: even if only tor-startos jumps to the next SDK major, block it
   const transitiveLock = clone(basePackageLock)
   transitiveLock.packages['node_modules/tor-startos'].dependencies[
     '@start9labs/start-sdk'
-  ] = '5.0.1'
+  ] = sdkVersions.nextMajor
   const transitiveResult = evaluateDependabotPr({
     repository: ALLOWED_REPOSITORY,
     headRepository: ALLOWED_REPOSITORY,
@@ -514,11 +534,12 @@ test('Hardening Gate (real production evaluator) - blocks PR #177 cross-major co
   assert.strictEqual(transitiveResult.eligible, false)
   assert.strictEqual(transitiveResult.category, 'sdk-major-mismatch')
 
-  // Exact PR #178 scenario: @start9labs/start-sdk 4.1.0 -> 5.0.1
+  // PR #178 scenario: root @start9labs/start-sdk crosses a major boundary
   const pr178Pkg = clone(basePackageJson)
-  pr178Pkg.dependencies['@start9labs/start-sdk'] = '5.0.1'
+  pr178Pkg.dependencies['@start9labs/start-sdk'] = sdkVersions.nextMajor
   const pr178Lock = clone(basePackageLock)
-  pr178Lock.packages['node_modules/@start9labs/start-sdk'].version = '5.0.1'
+  pr178Lock.packages['node_modules/@start9labs/start-sdk'].version =
+    sdkVersions.nextMajor
   const pr178Result = evaluateDependabotPr({
     repository: ALLOWED_REPOSITORY,
     headRepository: ALLOWED_REPOSITORY,
@@ -676,10 +697,11 @@ test('Hardening Gate (real production evaluator) - enforces StartOS fork air-gap
   assert.strictEqual(tamperedPkgRes.category, 'package-json-tampering')
 
   // 5. Dual hoisted SDK copy, untrusted registry URL, and new hasInstallScript package MUST be blocked
+  const sdkVersions = deriveSdkVersions(basePackageJson)
   const dualSdkLock = clone(basePackageLock)
   dualSdkLock.packages['node_modules/lnd-startos/node_modules/@start9labs/start-sdk'] = {
-    version: '4.1.0',
-    resolved: 'https://registry.npmjs.org/@start9labs/start-sdk/-/start-sdk-4.1.0.tgz',
+    version: sdkVersions.current,
+    resolved: `https://registry.npmjs.org/@start9labs/start-sdk/-/start-sdk-${sdkVersions.current}.tgz`,
   }
   assert.strictEqual(
     evaluateDependabotPr({
@@ -744,9 +766,9 @@ test('Hardening Gate (real production evaluator) - enforces StartOS fork air-gap
   assert.strictEqual(newInstallRes.eligible, false)
   assert.strictEqual(newInstallRes.category, 'new-install-script')
 
-  // 5b. Stale lockfile-only PR (4.1.0 headPackageJson) evaluated against upgraded 5.0.1 basePackageJson MUST fail closed
+  // 5b. Stale lockfile-only PR evaluated against an upgraded next-major basePackageJson MUST fail closed
   const upgradedBasePkg = clone(basePackageJson)
-  upgradedBasePkg.dependencies['@start9labs/start-sdk'] = '5.0.1'
+  upgradedBasePkg.dependencies['@start9labs/start-sdk'] = sdkVersions.nextMajor
   const staleLockOnlyRes = evaluateDependabotPr({
     repository: ALLOWED_REPOSITORY,
     headRepository: ALLOWED_REPOSITORY,

@@ -42,8 +42,8 @@ AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25
 `
 
-test('SDK 4 dependency contract: node packages and TunnelSats declare @start9labs/start-sdk >= 4.0.0 (< 5.0.0) with a single hoisted SDK copy', () => {
-  const sdkRange = VersionRange.parse('>=4.0.0:0 <5.0.0:0')
+test('SDK 5 dependency contract: node packages and TunnelSats declare @start9labs/start-sdk >= 5.0.0 (< 6.0.0) with a single hoisted SDK copy', () => {
+  const sdkRange = VersionRange.parse('>=5.0.0:0 <6.0.0:0')
   const packages = [
     join(REPO_ROOT, 'package.json'),
     join(REPO_ROOT, 'node_modules/lnd-startos/package.json'),
@@ -63,7 +63,7 @@ test('SDK 4 dependency contract: node packages and TunnelSats declare @start9lab
     assert.ok(
       normalizedVer.length > 0 &&
         ExtendedVersion.parse(`${normalizedVer}:0`).satisfies(sdkRange),
-      `${pkg.name ?? pkgPath} must depend on @start9labs/start-sdk >= 4.0.0 (< 5.0.0), got "${rawSdkVer}"`,
+      `${pkg.name ?? pkgPath} must depend on @start9labs/start-sdk >= 5.0.0 (< 6.0.0), got "${rawSdkVer}"`,
     )
   }
 
@@ -80,7 +80,7 @@ test('SDK 4 dependency contract: node packages and TunnelSats declare @start9lab
   )
 })
 
-test('SDK 4 version range contract: QA baseline and start-sdk 3/4 node releases satisfy declared dependency ranges', () => {
+test('SDK 5 version range contract: QA baseline and start-sdk 3/4/5 node releases satisfy declared dependency ranges', () => {
   const lndDeps = getDependenciesForConfig({
     enabled: true,
     'target-node': 'lnd',
@@ -123,6 +123,7 @@ test('SDK 4 version range contract: QA baseline and start-sdk 3/4 node releases 
         '0.21.4-beta:3',
         '0.21.6-beta:3',
         '0.21.8-beta:3',
+        '0.21.8-beta:10',
       ],
       rejected: ['0.21.3-beta:9', '0.21.2-beta:5'],
     },
@@ -139,6 +140,7 @@ test('SDK 4 version range contract: QA baseline and start-sdk 3/4 node releases 
         '26.6.9:3',
         '26.6.10:3',
         '26.6.10:9',
+        '26.12:0',
       ],
       rejected: ['26.6.8:2', '26.6.2:0'],
     },
@@ -146,7 +148,14 @@ test('SDK 4 version range contract: QA baseline and start-sdk 3/4 node releases 
       packageId: 'eclair',
       rangeStr: eclairDeps.eclair.versionRange,
       installedCurrent: (eclairVersionGraph as any).current.options.version,
-      versions: ['0.14.3:3', '0.14.3:4', '0.14.3:5', '0.14.6:2', '0.14.6:5'],
+      versions: [
+        '0.14.3:3',
+        '0.14.3:4',
+        '0.14.3:5',
+        '0.14.6:2',
+        '0.14.6:5',
+        '0.14.9:1',
+      ],
       rejected: ['0.14.3:2', '0.14.2:0'],
     },
     {
@@ -160,6 +169,7 @@ test('SDK 4 version range contract: QA baseline and start-sdk 3/4 node releases 
         '0.4.9.14:0',
         '0.4.9.14:1',
         '0.4.9.15:1',
+        '0.4.9.18:2',
       ],
       rejected: ['0.4.9.11:1'],
     },
@@ -477,24 +487,50 @@ test('SDK 3 pay-invoice settlement contract: resolvePayInvoice actions accept Tu
       assert.ok(specRecord['max-fee-percent'].default >= 0)
     }
     if ('confirmed' in specRecord) {
-      assert.equal(
-        specRecord.confirmed?.default,
-        false,
-        `${packageId} pay-invoice confirmed toggle must default to false`,
-      )
+      if (specRecord.confirmed?.type === 'acknowledgement') {
+        assert.equal(
+          specRecord.confirmed?.default,
+          undefined,
+          `${packageId} pay-invoice acknowledgement must not carry a default value`,
+        )
+      } else {
+        assert.equal(
+          specRecord.confirmed?.default,
+          false,
+          `${packageId} pay-invoice confirmed toggle must default to false`,
+        )
+      }
     }
 
     // Merging the partial task input over the node's InputSpec defaults must
-    // yield a complete form payload accepted by the full action validator.
-    const mergedFormInput = {
+    // require explicit user acknowledgement (Value.acknowledgement -> literal true)
+    // and succeed once the user ticks the acknowledgement checkbox.
+    const unconfirmedFormInput = {
       ...resolveSpecDefaults(specRecord),
       ...taskInput.set,
     }
-    assert.deepEqual(
-      built.validator.parse(mergedFormInput),
-      mergedFormInput,
-      `${packageId} pay-invoice validator must accept task prefill merged over InputSpec defaults`,
-    )
+    if (specRecord.confirmed?.type === 'acknowledgement') {
+      assert.equal(
+        built.validator.safeParse(unconfirmedFormInput).success,
+        false,
+        `${packageId} pay-invoice validator must reject submission until user ticks acknowledgement`,
+      )
+      const acknowledgedFormInput = {
+        ...unconfirmedFormInput,
+        confirmed: true,
+      }
+      assert.deepEqual(
+        built.validator.parse(acknowledgedFormInput),
+        acknowledgedFormInput,
+        `${packageId} pay-invoice validator must accept acknowledged task prefill merged over InputSpec defaults`,
+      )
+    } else {
+      assert.deepEqual(
+        built.validator.parse(unconfirmedFormInput),
+        unconfirmedFormInput,
+        `${packageId} pay-invoice validator must accept task prefill merged over InputSpec defaults`,
+      )
+    }
 
     // Passing a whitespace-only invoice skips container/RPC decode helpers while
     // exercising the node's Pay Invoice prefill-hardening guard (which refuses

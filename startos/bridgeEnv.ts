@@ -11,15 +11,16 @@ type Effects = Parameters<typeof sdk.host.getBridgeAddress>[0]
  */
 export const TOR_SOCKS_HOST_ID = 'socks'
 export const TOR_SOCKS_PORT = 9050
+export const TOR_SOCKS_BRIDGE_HOST = 'startos.internal'
 
 /**
- * The bridge address of the Tor service's SOCKS5 proxy (`10.0.3.1:9050`).
+ * The bridge address of the Tor service's SOCKS5 proxy (`startos.internal:9050`
+ * on StartOS 0.4.3+, or `<osIp>:9050` via fallbackPort while Tor is absent).
  * `<package>.startos` names (and StartOS 0.3's `tor.embassy`) are not
  * supported; dependents dial this address. 9050 is the one external port
- * StartOS guarantees, so with it as the fallback the value never changes when
- * Tor is installed or removed: `.const()` restarts main only if Tor's binding
- * moves. See "The Tor exception: always-on flags" in
- * https://docs.start9.com/packaging/0.4.0.x/service-to-service.html
+ * StartOS guarantees, so with it as the fallback `.const()` re-runs main only
+ * when Tor's bridge address changes. See "The Tor exception: always-on flags"
+ * in https://docs.start9.com/packaging/0.4.0.x/service-to-service.html
  */
 export function torSocksAddress(effects: Effects) {
   return sdk.host.getBridgeAddress(effects, {
@@ -55,8 +56,8 @@ export function readTorSocksAddress(effects: Effects): Promise<string | null> {
  *
  * TOR_SOCKS_HOST, TOR_SOCKS_PORT: the Tor proxy address from torSocksAddress,
  * which Tor-routed NWC relay connections dial. Left out unless it is
- * `<IPv4>:<port>`; bridge.py then refuses those connections instead of
- * dialling anything else.
+ * `startos.internal:<port>` or `<IPv4>:<port>`; bridge.py then refuses those
+ * connections instead of dialling anything else.
  */
 export function bridgeEnv(
   torSocksAddress: string | null,
@@ -64,10 +65,16 @@ export function bridgeEnv(
   const env: Record<string, string> = {
     PACKAGE_VERSION: current.options.version,
   }
-  const match = /^([0-9.]+):([0-9]{1,5})$/.exec(torSocksAddress ?? '')
+  const match = /^([a-z0-9.]+):([0-9]{1,5})$/.exec(torSocksAddress ?? '')
+  const host = match?.[1] ?? ''
   const port = Number(match?.[2])
-  if (match && isIPv4(match[1]) && port >= 1 && port <= 65535) {
-    env.TOR_SOCKS_HOST = match[1]
+  if (
+    match &&
+    (host === TOR_SOCKS_BRIDGE_HOST || isIPv4(host)) &&
+    port >= 1 &&
+    port <= 65535
+  ) {
+    env.TOR_SOCKS_HOST = host
     env.TOR_SOCKS_PORT = String(port)
   }
   return env

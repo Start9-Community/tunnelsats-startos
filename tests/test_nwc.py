@@ -1127,6 +1127,12 @@ class TestTorSocksAddress(unittest.TestCase):
             ("", "9050"),
             ("10.0.3.1", ""),
             ("tor.embassy", "9050"),
+            ("evil.startos.internal", "9050"),
+            ("startos.internal.evil", "9050"),
+            ("STARTOS.INTERNAL", "9050"),
+            ("startos.internal ", "9050"),
+            ("startos.internal:9050", "9050"),
+            ("startos.internal", "0"),
             ("10.0.3.1:9050", "9050"),
             ("10.0.3.1", "0"),
             ("10.0.3.1", "65536"),
@@ -1146,6 +1152,11 @@ class TestTorSocksAddress(unittest.TestCase):
                     lookup.assert_not_called()
                     connect.assert_not_called()
                     new_socket.assert_not_called()
+
+    def test_startos_internal_bridge_hostname_is_accepted(self):
+        with patch.object(bridge, "TOR_SOCKS_HOST", "startos.internal"), \
+                patch.object(bridge, "TOR_SOCKS_PORT", "9050"):
+            self.assertEqual(bridge._tor_socks_address(), ("startos.internal", 9050))
 
     def test_a_malformed_port_disables_only_the_tor_path(self):
         # TOR_SOCKS_PORT used to be parsed on import, so a bad value stopped

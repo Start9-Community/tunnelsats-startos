@@ -10,7 +10,7 @@ import {
   readTorSocksAddress,
   TOR_SOCKS_HOST_ID,
   TOR_SOCKS_PORT,
-  torSocksAddress,
+  torSocksPort,
 } from '../startos/bridgeEnv'
 import { current } from '../startos/versions/current'
 
@@ -24,7 +24,7 @@ test('the Tor SOCKS binding constants mirror tor-startos', async () => {
   assert.equal(TOR_SOCKS_PORT, tor.socksPort)
 })
 
-test('the Tor proxy is resolved on the tor package, with 9050 as fallback', async () => {
+test('the Tor proxy port is resolved on the tor package, with 9050 as fallback', async () => {
   const requests: { packageId?: string; hostId?: string }[] = []
   const effects = {
     // Tor not installed: StartOS has no host for it.
@@ -34,7 +34,7 @@ test('the Tor proxy is resolved on the tor package, with 9050 as fallback', asyn
     },
     getOsIp: async () => '10.0.3.1',
   }
-  assert.equal(await torSocksAddress(effects as never).once(), '10.0.3.1:9050')
+  assert.equal(await torSocksPort(effects as never).once(), '9050')
   assert.deepEqual(requests, [{ packageId: 'tor', hostId: 'socks' }])
 })
 
@@ -47,6 +47,13 @@ const torHost = (port: number) => {
     port,
     metadata: { kind: 'ipv4', gateway },
   })
+  const bridgeDomain = {
+    ssl: false,
+    public: false,
+    hostname: 'startos.internal',
+    port,
+    metadata: { kind: 'private-domain', gateways: ['lxcbr0'] },
+  }
   return {
     bindings: {
       [TOR_SOCKS_PORT]: {
@@ -56,6 +63,7 @@ const torHost = (port: number) => {
           guaWan: [],
           lanEnabled: [],
           available: [
+            bridgeDomain,
             address('127.0.0.1', 'lo'),
             address('10.0.3.1', 'lxcbr0'),
           ],
@@ -66,12 +74,15 @@ const torHost = (port: number) => {
   }
 }
 
-test('an installed Tor resolves to its bridge address, which equals the fallback', async () => {
+test('an installed Tor resolves to the OS IP and its bridge port, never startos.internal', async () => {
   const effects = {
-    getHostInfo: async () => torHost(TOR_SOCKS_PORT),
+    isInContext: true,
+    onLeaveContext: () => {},
+    constRetry: () => {},
+    getHostInfo: async () => torHost(9051),
     getOsIp: async () => '10.0.3.1',
   }
-  assert.equal(await torSocksAddress(effects as never).once(), '10.0.3.1:9050')
+  assert.equal(await readTorSocksAddress(effects as never), '10.0.3.1:9051')
 })
 
 test('main re-runs when the Tor proxy address changes, not when Tor is installed', async () => {
@@ -229,6 +240,7 @@ test('a Tor proxy address that is not <IPv4>:<port> is left out', () => {
     null,
     '',
     'tor.embassy:9050',
+    'startos.internal:9050',
     '10.0.3.1',
     '10.0.3.1:',
     '10.0.3.1:0',

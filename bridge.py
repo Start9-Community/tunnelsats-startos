@@ -3867,21 +3867,18 @@ def _recv_exact(sock, length, deadline=None):
     return bytes(buf)
 
 
-TOR_SOCKS_BRIDGE_HOST = "startos.internal"
 _TOR_SOCKS_PORT_RE = re.compile(r"[0-9]{1,5}")
 
 
 def _tor_socks_address():
     """The (host, port) of the Tor SOCKS5 proxy from TOR_SOCKS_HOST and
-    TOR_SOCKS_PORT. Accepts StartOS's bridge hostname (`startos.internal`) or
-    an IP literal (`fallbackPort` while Tor is absent). Raises NwcError if
-    either is missing or invalid."""
+    TOR_SOCKS_PORT. The host must be an IP address, so reaching the proxy needs
+    no DNS lookup. Raises NwcError if either is missing or invalid."""
     host, port = str(TOR_SOCKS_HOST), str(TOR_SOCKS_PORT)
-    if host != TOR_SOCKS_BRIDGE_HOST:
-        try:
-            ipaddress.ip_address(host)
-        except ValueError:
-            host = None
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        host = None
     if host and _TOR_SOCKS_PORT_RE.fullmatch(port) and 1 <= int(port) <= 65535:
         return host, int(port)
     raise NwcError(

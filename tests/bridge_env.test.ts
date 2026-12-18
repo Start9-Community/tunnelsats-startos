@@ -8,10 +8,9 @@ import {
   bridgeEnv,
   HEALTH_SUBSCRIPTION_TIMEOUT_MS,
   readTorSocksAddress,
-  TOR_SOCKS_BRIDGE_HOST,
   TOR_SOCKS_HOST_ID,
   TOR_SOCKS_PORT,
-  torSocksAddress,
+  torSocksPort,
 } from '../startos/bridgeEnv'
 import { current } from '../startos/versions/current'
 
@@ -25,7 +24,7 @@ test('the Tor SOCKS binding constants mirror tor-startos', async () => {
   assert.equal(TOR_SOCKS_PORT, tor.socksPort)
 })
 
-test('the Tor proxy is resolved on the tor package, with 9050 as fallback', async () => {
+test('the Tor proxy port is resolved on the tor package, with 9050 as fallback', async () => {
   const requests: { packageId?: string; hostId?: string }[] = []
   const effects = {
     // Tor not installed: StartOS has no host for it.
@@ -35,13 +34,13 @@ test('the Tor proxy is resolved on the tor package, with 9050 as fallback', asyn
     },
     getOsIp: async () => '10.0.3.1',
   }
-  assert.equal(await torSocksAddress(effects as never).once(), '10.0.3.1:9050')
+  assert.equal(await torSocksPort(effects as never).once(), '9050')
   assert.deepEqual(requests, [{ packageId: 'tor', hostId: 'socks' }])
 })
 
-/** Tor's socks binding as StartOS 0.4.3+ reports it, published on `port`. */
+/** Tor's socks binding as StartOS reports it, published on `port`. */
 const torHost = (port: number) => {
-  const ipAddress = (hostname: string, gateway: string) => ({
+  const address = (hostname: string, gateway: string) => ({
     ssl: false,
     public: false,
     hostname,
@@ -51,7 +50,7 @@ const torHost = (port: number) => {
   const bridgeDomain = {
     ssl: false,
     public: false,
-    hostname: TOR_SOCKS_BRIDGE_HOST,
+    hostname: 'startos.internal',
     port,
     metadata: { kind: 'private-domain', gateways: ['lxcbr0'] },
   }
@@ -64,9 +63,9 @@ const torHost = (port: number) => {
           guaWan: [],
           lanEnabled: [],
           available: [
-            ipAddress('127.0.0.1', 'lo'),
-            ipAddress('10.0.3.1', 'lxcbr0'),
             bridgeDomain,
+            address('127.0.0.1', 'lo'),
+            address('10.0.3.1', 'lxcbr0'),
           ],
         },
         interfaces: {},
@@ -75,51 +74,18 @@ const torHost = (port: number) => {
   }
 }
 
-test('an installed Tor resolves to its startos.internal bridge address', async () => {
-  const effects = {
-    getHostInfo: async () => torHost(TOR_SOCKS_PORT),
-    getOsIp: async () => '10.0.3.1',
-  }
-  assert.equal(
-    await torSocksAddress(effects as never).once(),
-    `${TOR_SOCKS_BRIDGE_HOST}:${TOR_SOCKS_PORT}`,
-  )
-})
-
-test('main re-runs when the Tor proxy address changes, not on unchanged notifications', async () => {
-  let host: ReturnType<typeof torHost> | null = torHost(TOR_SOCKS_PORT)
-  let hostChanged = () => {}
-  let reruns = 0
+test('an installed Tor resolves to the OS IP and its bridge port, never startos.internal', async () => {
   const effects = {
     isInContext: true,
     onLeaveContext: () => {},
-    constRetry: () => {
-      reruns++
-    },
-    getHostInfo: async (opts: { callback?: () => void }) => {
-      hostChanged = opts.callback ?? (() => {})
-      return host
-    },
+    constRetry: () => {},
+    getHostInfo: async () => torHost(9051),
     getOsIp: async () => '10.0.3.1',
   }
-  const settled = () => new Promise((resolve) => setImmediate(resolve))
-  assert.equal(
-    await readTorSocksAddress(effects as never),
-    `${TOR_SOCKS_BRIDGE_HOST}:${TOR_SOCKS_PORT}`,
-  )
-
-  host = torHost(TOR_SOCKS_PORT)
-  hostChanged()
-  await settled()
-  assert.equal(reruns, 0)
-
-  host = torHost(9051)
-  hostChanged()
-  await settled()
-  assert.equal(reruns, 1)
+  assert.equal(await readTorSocksAddress(effects as never), '10.0.3.1:9051')
 })
 
-test('main re-runs once when Tor becomes installed and switches from fallback IP to startos.internal', async () => {
+test('main re-runs when the Tor proxy address changes, not when Tor is installed', async () => {
   let host: ReturnType<typeof torHost> | null = null // Tor not installed
   let hostChanged = () => {}
   let reruns = 0
@@ -139,6 +105,11 @@ test('main re-runs once when Tor becomes installed and switches from fallback IP
   assert.equal(await readTorSocksAddress(effects as never), '10.0.3.1:9050')
 
   host = torHost(TOR_SOCKS_PORT)
+  hostChanged()
+  await settled()
+  assert.equal(reruns, 0)
+
+  host = torHost(9051)
   hostChanged()
   await settled()
   assert.equal(reruns, 1)
@@ -256,12 +227,7 @@ test('leaving main aborts the in-flight health subscription exec (SIGKILL) only'
   await inFlight
 })
 
-test('bridge.py processes get the Tor proxy bridge address (startos.internal and IPv4 fallback)', () => {
-  assert.deepEqual(bridgeEnv('startos.internal:9050'), {
-    PACKAGE_VERSION: current.options.version,
-    TOR_SOCKS_HOST: 'startos.internal',
-    TOR_SOCKS_PORT: '9050',
-  })
+test('bridge.py processes get the Tor proxy bridge address', () => {
   assert.deepEqual(bridgeEnv('10.0.3.1:9050'), {
     PACKAGE_VERSION: current.options.version,
     TOR_SOCKS_HOST: '10.0.3.1',
@@ -269,20 +235,12 @@ test('bridge.py processes get the Tor proxy bridge address (startos.internal and
   })
 })
 
-test('a Tor proxy address that is not startos.internal:<port> or <IPv4>:<port> is left out', () => {
+test('a Tor proxy address that is not <IPv4>:<port> is left out', () => {
   for (const address of [
     null,
     '',
     'tor.embassy:9050',
-    'evil.startos.internal:9050',
-    'startos.internal.evil:9050',
-    'STARTOS.INTERNAL:9050',
-    'startos.internal',
-    'startos.internal:',
-    'startos.internal:0',
-    'startos.internal:65536',
-    ' startos.internal:9050',
-    'startos.internal:9050\n',
+    'startos.internal:9050',
     '10.0.3.1',
     '10.0.3.1:',
     '10.0.3.1:0',
@@ -300,7 +258,7 @@ test('a Tor proxy address that is not startos.internal:<port> or <IPv4>:<port> i
   }
 })
 
-test('bridge.py dials the Tor proxy bridgeEnv names (startos.internal and IPv4), and none without it', () => {
+test('bridge.py dials the Tor proxy bridgeEnv names, and none without it', () => {
   const { TOR_SOCKS_HOST: _h, TOR_SOCKS_PORT: _p, ...base } = process.env
   const proxyOf = (env: Record<string, string>) =>
     execFileSync(
@@ -308,10 +266,6 @@ test('bridge.py dials the Tor proxy bridgeEnv names (startos.internal and IPv4),
       ['-c', 'import bridge; print(*bridge._tor_socks_address())'],
       { cwd: REPO, env: { ...base, ...env }, encoding: 'utf8', stdio: 'pipe' },
     ).trim()
-  assert.equal(
-    proxyOf(bridgeEnv('startos.internal:9050')),
-    'startos.internal 9050',
-  )
   assert.equal(proxyOf(bridgeEnv('10.0.3.1:9050')), '10.0.3.1 9050')
   assert.throws(
     () => proxyOf(bridgeEnv(null)),

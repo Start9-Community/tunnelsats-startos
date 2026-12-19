@@ -55,26 +55,6 @@ export function renewalInputFromIntent(
   }
 }
 
-/**
- * The merge() patch that replaces the result slot of `kind`. merge() is a
- * deep merge, so every optional field is cleared explicitly: an earlier
- * result's error or payment hash must not carry over to this one.
- */
-export function resultPatch(
-  kind: DashboardIntentKind,
-  result: DashboardIntentResult,
-): Partial<DashboardIntentResultsFile> {
-  return {
-    [kind]: {
-      targetNode: undefined,
-      paymentHash: undefined,
-      reused: undefined,
-      error: undefined,
-      ...result,
-    },
-  }
-}
-
 export function sanitizeIntentError(err: unknown): string {
   const raw =
     err instanceof Error ? err.message : String(err ?? 'Unknown error')
@@ -108,6 +88,7 @@ export interface IntentActionOutcome {
 export interface IntentRunnerOps {
   now(): Date
   readIntents(): Promise<DashboardIntentsFile | null>
+  /** Unreadable results must stop dispatch. */
   readResults(): Promise<DashboardIntentResultsFile | null>
   writeResult(
     kind: DashboardIntentKind,
@@ -246,13 +227,12 @@ export function processDashboardIntents(
         .read()
         .once()
         .catch(() => null),
-    readResults: () =>
-      dashboardIntentResults
-        .read()
-        .once()
-        .catch(() => null),
+    readResults: () => dashboardIntentResults.read().once(),
     writeResult: (kind, result) =>
-      dashboardIntentResults.merge(effects, resultPatch(kind, result)),
+      dashboardIntentResults.update(effects, (current) => ({
+        ...current,
+        [kind]: result,
+      })),
     runBuy: async (intent, run) => {
       const config = await configJson
         .read()

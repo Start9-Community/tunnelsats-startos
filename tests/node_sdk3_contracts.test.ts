@@ -533,8 +533,7 @@ test('SDK 3 pay-invoice settlement contract: resolvePayInvoice actions accept Tu
     }
 
     // Passing a whitespace-only invoice skips container/RPC decode helpers while
-    // exercising the node's Pay Invoice prefill-hardening guard (which refuses
-    // tasks that preset amount, fee limit, or confirmation).
+    // exercising Pay Invoice's prefill handling.
     await specFn({
       effects: {} as never,
       prefill: buildPayInvoiceTaskInput('   ').set,

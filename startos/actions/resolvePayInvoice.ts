@@ -15,16 +15,7 @@ export function resolvePayInvoice(targetNode: string) {
   }
 }
 
-/**
- * Partial task prefill for raising Pay Invoice on LND, Core Lightning, or Eclair.
- *
- * StartOS deep-merges `set` over the target action's InputSpec defaults.
- * Presetting only `invoice` satisfies:
- * - LND and Core Lightning's Pay Invoice prefill guard (which refuses tasks
- *   that preset amount, fee limit, or confirmation), and
- * - Eclair's hardened Pay Invoice InputSpec (which declares only `invoice` and
- *   `amount`, relying on its action warning and configured fee boundaries).
- */
+/** Presets only the invoice; the amount, fee limit and confirmation are the user's to set. */
 export function buildPayInvoiceTaskInput(invoice: string) {
   return {
     kind: 'partial' as const,

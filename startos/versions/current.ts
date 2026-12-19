@@ -4,15 +4,15 @@ export const current = VersionInfo.of({
   version: '1.0.0:3',
   releaseNotes: {
     en_US:
-      'Update for StartOS 0.4.3 and current LND, Core Lightning, Eclair and Tor releases. Keep Tor-routed NWC connections dialing the OS bridge IP, limit Pay Invoice task prefills to the invoice, and always show IPv6 verification steps.',
+      'Requires StartOS 0.4.3. Pay Invoice tasks work with the current LND, Core Lightning and Eclair releases. `verify.sh` always shows the IPv6 checks.',
     es_ES:
-      'Actualización para StartOS 0.4.3 y las versiones actuales de LND, Core Lightning, Eclair y Tor. Mantiene las conexiones NWC a través de Tor usando la IP puente del sistema, limita el autorrelleno de Pagar factura a la factura y muestra siempre los pasos de verificación IPv6.',
+      'Requiere StartOS 0.4.3. Las tareas de pago de facturas funcionan con las versiones actuales de LND, Core Lightning y Eclair. `verify.sh` siempre muestra las comprobaciones de IPv6.',
     de_DE:
-      'Aktualisierung für StartOS 0.4.3 sowie aktuelle LND-, Core-Lightning-, Eclair- und Tor-Versionen. Tor-geroutete NWC-Verbindungen nutzen weiterhin die OS-Bridge-IP, Rechnung-bezahlen-Aufgaben füllen nur die Rechnung vorab aus und die IPv6-Prüfschritte werden immer angezeigt.',
+      'Erfordert StartOS 0.4.3. Aufgaben zum Bezahlen von Rechnungen funktionieren mit den aktuellen Versionen von LND, Core Lightning und Eclair. `verify.sh` zeigt die IPv6-Prüfschritte immer an.',
     pl_PL:
-      'Aktualizacja dla StartOS 0.4.3 oraz bieżących wydań LND, Core Lightning, Eclair i Tor. Połączenia NWC przez Tor nadal łączą się z adresem IP mostka systemu, zadania opłacenia faktury wypełniają wyłącznie fakturę, a kroki weryfikacji IPv6 są zawsze wyświetlane.',
+      'Wymaga StartOS 0.4.3. Zadania opłacania faktur działają z aktualnymi wersjami LND, Core Lightning i Eclair. `verify.sh` zawsze wyświetla kroki weryfikacji IPv6.',
     fr_FR:
-      'Mise à jour pour StartOS 0.4.3 et les versions actuelles de LND, Core Lightning, Eclair et Tor. Les connexions NWC via Tor utilisent toujours l’adresse IP du pont système, les tâches Payer une facture ne préremplissent que la facture et les étapes de vérification IPv6 sont toujours affichées.',
+      'Nécessite StartOS 0.4.3. Les tâches de paiement de factures fonctionnent avec les versions actuelles de LND, Core Lightning et Eclair. `verify.sh` affiche toujours les vérifications IPv6.',
   },
   migrations: {
     up: async ({ effects }) => {},

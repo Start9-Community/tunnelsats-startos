@@ -8,16 +8,19 @@
     "test:all": "tsx --test tests/*.test.ts && python3 -m unittest discover -s tests -p 'test_*.py' && npx -y bats tests/*.bats"
   },
   "dependencies": {
-    "@start9labs/start-sdk": "3.1.0",
+    "@start9labs/start-sdk": "5.0.1",
     "cln-startos": "github:Start9Labs/cln-startos#next",
     "eclair-startos": "github:Start9Labs/eclair-startos#next",
     "lnd-startos": "github:Start9Labs/lnd-startos#next"
   },
   "overrides": {
-    "@start9labs/start-sdk": "$@start9labs/start-sdk"
+    "@start9labs/start-sdk": "$@start9labs/start-sdk",
+    "@typescript-eslint/typescript-estree": {
+      "minimatch": "^11.0.8"
+    }
   },
   "devDependencies": {
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "yaml": "^2.9.1"
   }
 }

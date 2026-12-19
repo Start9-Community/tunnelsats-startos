@@ -33,8 +33,16 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Install dependencies (no lifecycle scripts)
+        run: npm ci --ignore-scripts
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      # Same SDK lint the Start9 package build (s9pk.mk) runs; fails here
+      # in seconds instead of minutes into the package build.
+      - name: Lint (Start9 SDK rules)
+        run: npm run lint
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -49,17 +57,9 @@ jobs:
       - name: Run complete test suite
         run: npm run test:all
 
-      - name: TypeScript typecheck
-        run: npx tsc --noEmit
-
-      # Same SDK lint the Start9 package build (s9pk.mk) runs; fails here
-      # in seconds instead of minutes into the package build.
-      - name: Lint (Start9 SDK rules)
-        run: npm run lint
-
   build:
     needs: test
     permissions:
       contents: read
     uses: Start9Labs/start-technologies/.github/workflows/build.yml@master
-    # No DEV_KEY — a PR build doesn't publish, so it doesn't need the signing key.
+    # No DEV_KEY - a PR build does not publish, so it must never receive the signing key.

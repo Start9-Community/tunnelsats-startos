@@ -14,3 +14,14 @@ export function resolvePayInvoice(targetNode: string) {
       return { packageId: 'lnd', payInvoiceAction: lndPayInvoice }
   }
 }
+
+/** Presets only the invoice; the amount, fee limit and confirmation are the user's to set. */
+export function buildPayInvoiceTaskInput(invoice: string) {
+  return {
+    kind: 'partial' as const,
+    accept: [] as never[],
+    set: {
+      invoice,
+    },
+  }
+}

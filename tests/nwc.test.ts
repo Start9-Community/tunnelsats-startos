@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   parseNwcUri,
   calculateRecommendedBudget,
@@ -25,7 +28,11 @@ import {
   type NoticeState,
   type PlannedNotification,
 } from '../startos/notifications'
-import { runConnectWallet } from '../startos/actions/connectWallet'
+import {
+  runConnectWallet,
+  startConnectWallet,
+} from '../startos/actions/connectWallet'
+import { metaShape, tunnelsatsMeta } from '../startos/fileModels/tunnelsatsMeta'
 
 const VALID_PUBKEY = 'a'.repeat(64)
 const VALID_SECRET = 'b'.repeat(64)
@@ -190,6 +197,77 @@ test('runConnectWallet connects, enforces Tor for .onion relays, and disconnects
   assert.equal(metaFile.nwcRelayHost, undefined)
   assert.equal(metaFile.nwcRouteViaTor, undefined)
   assert.equal(metaFile.nwcAutoRenewState, null)
+})
+
+test('wallet changes preserve an unreadable payment ledger', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'wallet-meta-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const metaFile = tunnelsatsMeta.withPath(join(dir, 'meta.json'))
+  const malformed = '{"pendingOrder":'
+  writeFileSync(metaFile.path, malformed)
+  t.mock.method(tunnelsatsMeta, 'read', metaFile.read.bind(metaFile))
+  t.mock.method(tunnelsatsMeta, 'update', metaFile.update.bind(metaFile))
+  t.mock.method(tunnelsatsMeta, 'merge', metaFile.merge.bind(metaFile))
+
+  let removed = false
+  const ops = {
+    lockMeta: async <R>(fn: () => Promise<R>) => fn(),
+    writeWalletFile: async () => assert.fail('the wallet must not be replaced'),
+    removeWalletFile: async () => {
+      removed = true
+    },
+  }
+  await assert.rejects(
+    startConnectWallet(
+      {} as never,
+      { mode: 'connect', nwcUri: VALID_URI },
+      ops,
+    ),
+    SyntaxError,
+  )
+  await assert.rejects(
+    startConnectWallet({} as never, { mode: 'disconnect' }, ops),
+    SyntaxError,
+  )
+  assert.equal(removed, true)
+  assert.equal(readFileSync(metaFile.path, 'utf8'), malformed)
+})
+
+test('wallet changes create tunnelsats-meta.json cleanly when absent', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'wallet-meta-fresh-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const metaFile = tunnelsatsMeta.withPath(join(dir, 'meta.json'))
+  t.mock.method(tunnelsatsMeta, 'read', metaFile.read.bind(metaFile))
+  t.mock.method(tunnelsatsMeta, 'update', metaFile.update.bind(metaFile))
+  t.mock.method(tunnelsatsMeta, 'merge', metaFile.merge.bind(metaFile))
+
+  let walletWritten = false
+  let walletRemoved = false
+  const ops = {
+    lockMeta: async <R>(fn: () => Promise<R>) => fn(),
+    writeWalletFile: async () => {
+      walletWritten = true
+    },
+    removeWalletFile: async () => {
+      walletRemoved = true
+    },
+  }
+  await startConnectWallet(
+    {} as never,
+    { mode: 'connect', nwcUri: VALID_URI, routeViaTor: true },
+    ops,
+  )
+  assert.equal(walletWritten, true)
+  const afterConnect = await metaFile.read().once()
+  assert.equal(afterConnect?.nwcConnected, true)
+  assert.equal(afterConnect?.nwcRouteViaTor, true)
+
+  await startConnectWallet({} as never, { mode: 'disconnect' }, ops)
+  assert.equal(walletRemoved, true)
+  const afterDisconnect = await metaFile.read().once()
+  assert.equal(afterDisconnect?.nwcConnected, false)
+  assert.equal(afterDisconnect?.nwcRelayHost, undefined)
+  assert.equal(afterDisconnect?.nwcAutoRenewState, null)
 })
 
 test('dependencies: Tor is declared when nwcConnected && nwcRouteViaTor, and 7d/3d manual renew task is suppressed while NWC is healthy', async () => {
@@ -389,8 +467,12 @@ test('notifications: emits nwc-renewed, nwc-fallback, and nwc-restore once per s
   assert.ok(postedKinds.includes('nwc-restore'))
 })
 
-test('metaShape preserves all NWC auto-renewal fields written by bridge.py', async () => {
-  const { metaShape } = await import('../startos/fileModels/tunnelsatsMeta')
+test('a configuration awaiting its first status sync has no last sync time', () => {
+  const meta = metaShape.parse({ lastSync: null, syncSuccess: false })
+  assert.equal(meta.lastSync, null)
+})
+
+test('metaShape preserves all NWC auto-renewal fields written by bridge.py', () => {
   const raw = {
     publicKey: 'wg-pub-1',
     expiresAt: '2026-10-05T12:00:00Z',

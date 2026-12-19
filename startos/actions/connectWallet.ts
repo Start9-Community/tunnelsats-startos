@@ -141,11 +141,7 @@ export function startConnectWallet(
   const defaultOps: ConnectWalletOps = {
     now: () => new Date(),
     lockMeta: metaLockFor(effects),
-    readMeta: () =>
-      tunnelsatsMeta
-        .read()
-        .once()
-        .catch(() => null),
+    readMeta: () => tunnelsatsMeta.read().once(),
     writeWalletFile: async (record) => {
       await nwcWallet.write(effects, record)
       try {
@@ -160,7 +156,9 @@ export function startConnectWallet(
     removeWalletFile: async () => {
       await rm(walletPath, { force: true })
     },
-    writeMeta: (patch) => tunnelsatsMeta.merge(effects, patch),
+    // Changing wallets must not rebuild an unreadable payment ledger.
+    writeMeta: (patch) =>
+      tunnelsatsMeta.update(effects, (current) => ({ ...current, ...patch })),
   }
   return runConnectWallet(input, { ...defaultOps, ...opsOverride })
 }

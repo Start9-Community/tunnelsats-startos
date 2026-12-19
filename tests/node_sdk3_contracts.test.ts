@@ -18,7 +18,10 @@ import {
   getDependenciesForConfig,
   getTargetVpnConfig,
 } from '../startos/dependencies'
-import { resolvePayInvoice } from '../startos/actions/resolvePayInvoice'
+import {
+  buildPayInvoiceTaskInput,
+  resolvePayInvoice,
+} from '../startos/actions/resolvePayInvoice'
 import { TOR_SOCKS_HOST_ID, TOR_SOCKS_PORT } from '../startos/bridgeEnv'
 import { buildOffTaskInput, buildOnTaskInput } from '../startos/vpnHandoff'
 
@@ -39,14 +42,15 @@ AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25
 `
 
-test('SDK 3 dependency contract: node packages and TunnelSats declare @start9labs/start-sdk >= 3.0.6 (< 4.0.0)', () => {
-  const sdkRange = VersionRange.parse('>=3.0.6:0 <4.0.0:0')
+test('SDK 5 dependency contract: node packages and TunnelSats declare @start9labs/start-sdk >= 5.0.0 (< 6.0.0) with a single hoisted SDK copy', () => {
+  const sdkRange = VersionRange.parse('>=5.0.0:0 <6.0.0:0')
   const packages = [
     join(REPO_ROOT, 'package.json'),
     join(REPO_ROOT, 'node_modules/lnd-startos/package.json'),
     join(REPO_ROOT, 'node_modules/cln-startos/package.json'),
     join(REPO_ROOT, 'node_modules/eclair-startos/package.json'),
     join(REPO_ROOT, 'node_modules/tor-startos/package.json'),
+    join(REPO_ROOT, 'node_modules/bitcoin-core-startos/package.json'),
   ]
 
   for (const pkgPath of packages) {
@@ -59,12 +63,24 @@ test('SDK 3 dependency contract: node packages and TunnelSats declare @start9lab
     assert.ok(
       normalizedVer.length > 0 &&
         ExtendedVersion.parse(`${normalizedVer}:0`).satisfies(sdkRange),
-      `${pkg.name ?? pkgPath} must depend on @start9labs/start-sdk >= 3.0.6 (< 4.0.0), got "${rawSdkVer}"`,
+      `${pkg.name ?? pkgPath} must depend on @start9labs/start-sdk >= 5.0.0 (< 6.0.0), got "${rawSdkVer}"`,
     )
   }
+
+  const lock = JSON.parse(
+    readFileSync(join(REPO_ROOT, 'package-lock.json'), 'utf8'),
+  ) as { packages?: Record<string, { version?: string }> }
+  const sdkKeys = Object.keys(lock.packages ?? {}).filter((k) =>
+    k.endsWith('node_modules/@start9labs/start-sdk'),
+  )
+  assert.deepEqual(
+    sdkKeys,
+    ['node_modules/@start9labs/start-sdk'],
+    `package-lock.json must contain exactly one hoisted @start9labs/start-sdk copy, got ${JSON.stringify(sdkKeys)}`,
+  )
 })
 
-test('SDK 3 version range contract: QA baseline and start-sdk 3.0.6 node releases satisfy declared dependency ranges', () => {
+test('SDK 5 version range contract: QA baseline and start-sdk 3/4/5 node releases satisfy declared dependency ranges', () => {
   const lndDeps = getDependenciesForConfig({
     enabled: true,
     'target-node': 'lnd',
@@ -105,6 +121,9 @@ test('SDK 3 version range contract: QA baseline and start-sdk 3.0.6 node release
         '0.21.4-beta:1',
         '0.21.4-beta:2',
         '0.21.4-beta:3',
+        '0.21.6-beta:3',
+        '0.21.8-beta:3',
+        '0.21.8-beta:10',
       ],
       rejected: ['0.21.3-beta:9', '0.21.2-beta:5'],
     },
@@ -119,6 +138,9 @@ test('SDK 3 version range contract: QA baseline and start-sdk 3.0.6 node release
         '26.6.9:1',
         '26.6.9:2',
         '26.6.9:3',
+        '26.6.10:3',
+        '26.6.10:9',
+        '26.12:0',
       ],
       rejected: ['26.6.8:2', '26.6.2:0'],
     },
@@ -126,7 +148,14 @@ test('SDK 3 version range contract: QA baseline and start-sdk 3.0.6 node release
       packageId: 'eclair',
       rangeStr: eclairDeps.eclair.versionRange,
       installedCurrent: (eclairVersionGraph as any).current.options.version,
-      versions: ['0.14.3:3', '0.14.3:4', '0.14.3:5'],
+      versions: [
+        '0.14.3:3',
+        '0.14.3:4',
+        '0.14.3:5',
+        '0.14.6:2',
+        '0.14.6:5',
+        '0.14.9:1',
+      ],
       rejected: ['0.14.3:2', '0.14.2:0'],
     },
     {
@@ -139,6 +168,8 @@ test('SDK 3 version range contract: QA baseline and start-sdk 3.0.6 node release
         '0.4.9.13:1',
         '0.4.9.14:0',
         '0.4.9.14:1',
+        '0.4.9.15:1',
+        '0.4.9.18:2',
       ],
       rejected: ['0.4.9.11:1'],
     },
@@ -383,13 +414,33 @@ test('SDK 3 pay-invoice settlement contract: resolvePayInvoice actions accept Tu
     eclair: { packageId: 'eclair', action: eclairPayInvoice },
   } as const
 
-  // Exact payload raised by buySubscription, renewSubscription, resetBandwidth,
-  // and NWC fallback renewal tasks.
-  const taskPayload = {
-    invoice: 'lnbc45u1p0testinvoice',
-    amount: { selection: 'invoice' as const, value: {} },
-    'max-fee-percent': 1,
-    confirmed: false,
+  // Exact partial task input raised by buySubscription, renewSubscription,
+  // resetBandwidth, and NWC fallback renewal tasks.
+  const taskInput = buildPayInvoiceTaskInput('lnbc45u1p0testinvoice')
+  assert.deepEqual(taskInput, {
+    kind: 'partial',
+    accept: [],
+    set: {
+      invoice: 'lnbc45u1p0testinvoice',
+    },
+  })
+
+  const resolveSpecDefaults = (
+    spec: Record<string, Record<string, any>>,
+  ): Record<string, unknown> => {
+    const defaults: Record<string, unknown> = {}
+    for (const [key, field] of Object.entries(spec)) {
+      if (field?.type === 'union' && typeof field.default === 'string') {
+        const variantSpec = field.variants?.[field.default]?.spec ?? {}
+        defaults[key] = {
+          selection: field.default,
+          value: resolveSpecDefaults(variantSpec),
+        }
+      } else if (field && 'default' in field) {
+        defaults[key] = field.default
+      }
+    }
+    return defaults
   }
 
   for (const node of ['lnd', 'cln', 'eclair'] as const) {
@@ -412,14 +463,86 @@ test('SDK 3 pay-invoice settlement contract: resolvePayInvoice actions accept Tu
       prefill: null,
     })
 
-    assert.deepEqual(
-      built.validator.parse(taskPayload),
-      taskPayload,
-      `${packageId} pay-invoice validator must accept TunnelSats settlement task payload`,
+    // Every preset key must exist on the node's Pay Invoice InputSpec
+    // (ts-matches partialValidator ignores unknown keys at runtime, whereas
+    // tsc and StartOS reject/strip undeclared keys).
+    for (const key of Object.keys(taskInput.set)) {
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(built.spec, key),
+        `${packageId} pay-invoice InputSpec must declare task prefill key "${key}"`,
+      )
+    }
+
+    // Invoice-only partial tasks rely on each node's InputSpec defaults for
+    // amount (must default to invoice amount) and any optional fee/confirmation
+    // fields (confirmation must never default to true).
+    const specRecord = built.spec as Record<string, Record<string, any>>
+    assert.equal(
+      specRecord.amount?.default,
+      'invoice',
+      `${packageId} pay-invoice amount must default to 'invoice'`,
     )
+    if ('max-fee-percent' in specRecord) {
+      assert.equal(typeof specRecord['max-fee-percent']?.default, 'number')
+      assert.ok(specRecord['max-fee-percent'].default >= 0)
+    }
+    if ('confirmed' in specRecord) {
+      if (specRecord.confirmed?.type === 'acknowledgement') {
+        assert.equal(
+          specRecord.confirmed?.default,
+          undefined,
+          `${packageId} pay-invoice acknowledgement must not carry a default value`,
+        )
+      } else {
+        assert.equal(
+          specRecord.confirmed?.default,
+          false,
+          `${packageId} pay-invoice confirmed toggle must default to false`,
+        )
+      }
+    }
+
+    // Merging the partial task input over the node's InputSpec defaults must
+    // require explicit user acknowledgement (Value.acknowledgement -> literal true)
+    // and succeed once the user ticks the acknowledgement checkbox.
+    const unconfirmedFormInput = {
+      ...resolveSpecDefaults(specRecord),
+      ...taskInput.set,
+    }
+    if (specRecord.confirmed?.type === 'acknowledgement') {
+      assert.equal(
+        built.validator.safeParse(unconfirmedFormInput).success,
+        false,
+        `${packageId} pay-invoice validator must reject submission until user ticks acknowledgement`,
+      )
+      const acknowledgedFormInput = {
+        ...unconfirmedFormInput,
+        confirmed: true,
+      }
+      assert.deepEqual(
+        built.validator.parse(acknowledgedFormInput),
+        acknowledgedFormInput,
+        `${packageId} pay-invoice validator must accept acknowledged task prefill merged over InputSpec defaults`,
+      )
+    } else {
+      assert.deepEqual(
+        built.validator.parse(unconfirmedFormInput),
+        unconfirmedFormInput,
+        `${packageId} pay-invoice validator must accept task prefill merged over InputSpec defaults`,
+      )
+    }
+
+    // Passing a whitespace-only invoice skips container/RPC decode helpers while
+    // exercising Pay Invoice's prefill handling.
+    await specFn({
+      effects: {} as never,
+      prefill: buildPayInvoiceTaskInput('   ').set,
+      caller: null,
+    })
+
     assert.deepEqual(
-      inputSpec.partialValidator.parse(taskPayload),
-      taskPayload,
+      inputSpec.partialValidator.parse(taskInput.set),
+      taskInput.set,
       `${packageId} pay-invoice partialValidator must accept TunnelSats settlement task payload`,
     )
   }

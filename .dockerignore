@@ -1,7 +1,11 @@
 .git
+.gitmodules
 .gitignore
 .github
+.startos
 node_modules
+javascript
+ncc-cache
 *.s9pk
 docker-images
 *.tar

@@ -1,33 +1,60 @@
-# Auto-approve and enable native auto-merge for Dependabot eligible updates:
-# - Minor and patch npm dependency updates
-# - StartOS companion packages (bitcoin-core-startos, cln-startos, eclair-startos, lnd-startos, tor-startos) git commit updates
-# - GitHub Actions updates (minor/patch/SHA bumps)
+# Hardened auto-approve and native auto-merge gate for Dependabot PRs on
+# Tunnelsats/tunnelsats-startos (staging repo ONLY).
 #
-# Note: In tunnelsats-startos, merging to main does NOT publish a release to the StartOS store.
-# Release publishing strictly requires a signed tag (v*), preserving production air-gap safety.
+# Upstream StartOS Marketplace safety:
+# - On Start9-Community/tunnelsats-startos, merging to main runs
+#   tagAndRelease.yml and publishes directly to community-beta. This workflow
+#   is therefore hard-gated to `github.repository == 'Tunnelsats/tunnelsats-startos'`
+#   so syncing to Start9-Community can never auto-merge into the release fork.
+# - StartOS canonical workflows (`tagAndRelease.yml`, `release.yml`,
+#   `syncNext.yml`) and this privileged workflow (`dependabot-auto-merge.yml`)
+#   are excluded from auto-merge and always require human + TunnelSentinel review.
 #
 # How it works:
-# 1. Triggers on pull_request for Dependabot PRs (both actor and PR author must be dependabot[bot])
-# 2. Uses dependabot/fetch-metadata to inspect dependency names, update types, and ecosystem
-# 3. Verifies that only dependency/workflow files changed in the PR
-# 4. Auto-approves the PR, posts the 'TunnelSentinel / Code Review' exemption status, and enables native GitHub auto-merge (--auto --squash)
-# 5. GitHub automatically executes the merge ONLY AFTER all required CI build and test checks pass 100%
+# 1. Triggers on `pull_request` (never `pull_request_target`) strictly for
+#    same-repo Dependabot PRs on `Tunnelsats/tunnelsats-startos`.
+# 2. Fetches Dependabot metadata via `dependabot/fetch-metadata`.
+# 3. Checks out the trusted base commit (`base.sha`) and the PR head (`head.sha`)
+#    with `persist-credentials: false`, then executes `scripts/check-dependabot-pr.mjs`
+#    strictly from the trusted base branch without running `npm ci` or any
+#    dependency install scripts.
+# 4. Verifies file allow-list, `build.yml` upstream invariants, `package.json`
+#    structural integrity, single hoisted `@start9labs/start-sdk`, registry
+#    origins, no newly introduced `hasInstallScript: true` packages, and
+#    StartOS companion SDK major-version alignment (`package-lock.json`).
+# 5. ONLY if the static gate passes (`eligible == 'true'`): auto-approves,
+#    posts the `TunnelSentinel / Code Review` exemption status, and enables
+#    native GitHub auto-merge (`--auto --squash`), which still waits for all
+#    required Build + `.s9pk` matrix checks to pass 100%.
+# 6. If the gate holds the PR (`eligible == 'false'`): withholds approval and
+#    `TunnelSentinel / Code Review` exemption, disarms any stale auto-merge,
+#    and posts/updates a single idempotent diagnostic comment explaining why.
 
 name: Dependabot Auto-Merge
 
 on:
   pull_request:
+    branches: [main]
     types: [opened, synchronize, reopened]
 
-permissions:
-  contents: write
-  pull-requests: write
-  statuses: write
+permissions: {}
+
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   auto-merge:
     runs-on: ubuntu-latest
-    if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]'
+    if: >-
+      github.repository == 'Tunnelsats/tunnelsats-startos' &&
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
     steps:
       - name: Fetch Dependabot metadata
         id: metadata
@@ -35,84 +62,181 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Check that only dependency files changed
-        if: |
-          steps.metadata.outputs.update-type == 'version-update:semver-minor' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-          contains(steps.metadata.outputs.dependency-names, 'bitcoin-core-startos') ||
-          contains(steps.metadata.outputs.dependency-names, 'cln-startos') ||
-          contains(steps.metadata.outputs.dependency-names, 'eclair-startos') ||
-          contains(steps.metadata.outputs.dependency-names, 'lnd-startos') ||
-          contains(steps.metadata.outputs.dependency-names, 'tor-startos') ||
-          (steps.metadata.outputs.package-ecosystem == 'github_actions' && steps.metadata.outputs.update-type != 'version-update:semver-major')
+      - name: Checkout trusted base commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Checkout PR head commit (read-only data inspection)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr-head
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Evaluate Dependabot hardening gate (base-branch verifier)
+        id: gate
         run: |
           set -euo pipefail
-          files=$(gh api --paginate "repos/${{ github.repository }}/pulls/$PR_NUMBER/files" --jq '.[].filename')
-          printf 'Changed files:\n%s\n' "$files"
-          other=$(printf '%s\n' "$files" | grep -Ev '^(package\.json|package-lock\.json|\.github/workflows/[^/]+\.ya?ml)$' || true)
-          if [ -n "$other" ]; then
-            echo "::error::Not auto-merging: this PR changes files outside the dependency allow-list."
-            printf '%s\n' "$other"
-            exit 1
-          fi
+          gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" \
+            --jq '.[] | .filename, (.previous_filename // empty)' > /tmp/pr_files.txt
+          node base/scripts/check-dependabot-pr.mjs \
+            --repo "$REPO" \
+            --head-repo "$HEAD_REPO" \
+            --actor "$ACTOR" \
+            --pr-author "$PR_AUTHOR" \
+            --ecosystem "$ECOSYSTEM" \
+            --update-type "$UPDATE_TYPE" \
+            --dependency-names "$DEPENDENCY_NAMES" \
+            --files-file /tmp/pr_files.txt \
+            --base-dir base \
+            --head-dir pr-head \
+            --comment-file /tmp/dependabot_gate_comment.md \
+            --github-output "$GITHUB_OUTPUT"
         env:
+          REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          ACTOR: ${{ github.actor }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          ECOSYSTEM: ${{ steps.metadata.outputs.package-ecosystem }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          DEPENDENCY_NAMES: ${{ steps.metadata.outputs.dependency-names }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Auto-approve eligible Dependabot updates
-        if: |
-          steps.metadata.outputs.update-type == 'version-update:semver-minor' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-          contains(steps.metadata.outputs.dependency-names, 'bitcoin-core-startos') ||
-          contains(steps.metadata.outputs.dependency-names, 'cln-startos') ||
-          contains(steps.metadata.outputs.dependency-names, 'eclair-startos') ||
-          contains(steps.metadata.outputs.dependency-names, 'lnd-startos') ||
-          contains(steps.metadata.outputs.dependency-names, 'tor-startos') ||
-          (steps.metadata.outputs.package-ecosystem == 'github_actions' && steps.metadata.outputs.update-type != 'version-update:semver-major')
+      - name: Clear prior hold comment when PR becomes eligible
+        if: steps.gate.outputs.eligible == 'true'
         run: |
-          # Only approve if not already approved to reduce noise
-          if ! gh pr view "$PR_NUMBER" --repo "${{ github.repository }}" --json reviews -q '.reviews[].author.login' | grep -q 'github-actions'; then
-            gh pr review --approve "$PR_NUMBER" --repo "${{ github.repository }}"
-          else
-            echo "Already approved by github-actions."
+          set -euo pipefail
+          current_head=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')
+          if [ "$current_head" != "$HEAD_SHA" ]; then
+            echo "PR head moved from $HEAD_SHA to $current_head; skipping stale comment update."
+            exit 0
+          fi
+          existing_id=$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- dependabot-hardening-gate -->"))) | .id' | head -n 1 || true)
+          if [ -n "$existing_id" ]; then
+            printf '%s\n%s\n' \
+              '<!-- dependabot-hardening-gate -->' \
+              "**Dependabot Hardening Gate: ELIGIBLE** on commit \`${HEAD_SHA:0:7}\`. Previous hold cleared; auto-merge armed pending required CI checks." \
+              > /tmp/dependabot_gate_cleared.md
+            gh api --method PATCH "repos/${REPO}/issues/comments/${existing_id}" \
+              -F body=@/tmp/dependabot_gate_cleared.md >/dev/null
           fi
         env:
+          REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Mark the TunnelSentinel review as not required
-        if: |
-          steps.metadata.outputs.update-type == 'version-update:semver-minor' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-          contains(steps.metadata.outputs.dependency-names, 'bitcoin-core-startos') ||
-          contains(steps.metadata.outputs.dependency-names, 'cln-startos') ||
-          contains(steps.metadata.outputs.dependency-names, 'eclair-startos') ||
-          contains(steps.metadata.outputs.dependency-names, 'lnd-startos') ||
-          contains(steps.metadata.outputs.dependency-names, 'tor-startos') ||
-          (steps.metadata.outputs.package-ecosystem == 'github_actions' && steps.metadata.outputs.update-type != 'version-update:semver-major')
-        run: |
-          gh api --method POST "repos/${{ github.repository }}/statuses/$HEAD_SHA" \
-            -f state=success \
-            -f context='TunnelSentinel / Code Review' \
-            -f description='Not reviewed: Dependabot minor/patch/companion update, gated on CI' \
-            -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-        env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Enable native auto-merge for eligible Dependabot updates
-        if: |
-          steps.metadata.outputs.update-type == 'version-update:semver-minor' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-          contains(steps.metadata.outputs.dependency-names, 'bitcoin-core-startos') ||
-          contains(steps.metadata.outputs.dependency-names, 'cln-startos') ||
-          contains(steps.metadata.outputs.dependency-names, 'eclair-startos') ||
-          contains(steps.metadata.outputs.dependency-names, 'lnd-startos') ||
-          contains(steps.metadata.outputs.dependency-names, 'tor-startos') ||
-          (steps.metadata.outputs.package-ecosystem == 'github_actions' && steps.metadata.outputs.update-type != 'version-update:semver-major')
+        if: steps.gate.outputs.eligible == 'true'
         run: |
-          # Enable auto-merge (--auto): PR queues and merges ONLY after Build passes
-          gh pr merge "$PR_NUMBER" --auto --squash --repo "${{ github.repository }}"
+          set -euo pipefail
+          current_head=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')
+          if [ "$current_head" != "$HEAD_SHA" ]; then
+            echo "PR head moved from $HEAD_SHA to $current_head; skipping stale auto-merge."
+            exit 0
+          fi
+          # Bind auto-merge atomically to HEAD_SHA so GitHub rejects it if a newer commit arrived
+          gh pr merge "$PR_NUMBER" --auto --squash --match-head-commit "$HEAD_SHA" --repo "$REPO"
         env:
+          REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Auto-approve eligible Dependabot updates
+        if: steps.gate.outputs.eligible == 'true'
+        run: |
+          set -euo pipefail
+          current_head=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')
+          if [ "$current_head" != "$HEAD_SHA" ]; then
+            echo "PR head moved from $HEAD_SHA to $current_head; skipping stale approval."
+            exit 0
+          fi
+          # Only approve if no active APPROVED review from github-actions exists for HEAD_SHA
+          approved_ids=$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/reviews" \
+            | jq -r --arg head "$HEAD_SHA" '.[] | select(.state == "APPROVED" and .commit_id == $head and (.user.login == "github-actions" or .user.login == "github-actions[bot]")) | .id')
+          if [ -z "$approved_ids" ]; then
+            gh api --method POST "repos/${REPO}/pulls/${PR_NUMBER}/reviews" \
+              -f commit_id="$HEAD_SHA" \
+              -f event=APPROVE >/dev/null
+          else
+            echo "Already approved by github-actions for $HEAD_SHA."
+          fi
+        env:
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Mark the TunnelSentinel review as not required
+        if: steps.gate.outputs.eligible == 'true'
+        run: |
+          set -euo pipefail
+          current_head=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')
+          if [ "$current_head" != "$HEAD_SHA" ]; then
+            echo "PR head moved from $HEAD_SHA to $current_head; skipping stale status."
+            exit 0
+          fi
+          # Posted strictly LAST so any earlier step failure leaves the primary review gate withheld
+          gh api --method POST "repos/${REPO}/statuses/${HEAD_SHA}" \
+            -f state=success \
+            -f context='TunnelSentinel / Code Review' \
+            -f description='Not reviewed: Dependabot hardening gate passed, gated on CI' \
+            -f target_url="${RUN_URL}"
+        env:
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Hold ineligible Dependabot PR for manual & TunnelSentinel review
+        if: "!cancelled() && (failure() || steps.gate.outcome != 'success' || steps.gate.outputs.eligible != 'true')"
+        run: |
+          set -euo pipefail
+          current_head=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')
+          if [ "$current_head" != "$HEAD_SHA" ]; then
+            echo "PR head moved from $HEAD_SHA to $current_head; skipping stale hold."
+            exit 0
+          fi
+
+          # Disarm any auto-merge that may have been enabled on an earlier commit
+          gh pr merge "$PR_NUMBER" --disable-auto --repo "$REPO" 2>/dev/null || true
+
+          # Reuse the verifier's comment ONLY when the gate itself ran and returned eligible=false.
+          # For any earlier or later workflow failure, always write an explicit error comment
+          # instead of reusing the gate's ELIGIBLE message.
+          comment_file=/tmp/dependabot_gate_comment.md
+          if [ "$GATE_OUTCOME" != "success" ] || [ "$GATE_ELIGIBLE" != "false" ] || [ ! -s "$comment_file" ]; then
+            printf '%s\n%s\n\n%s\n\n%s\n' \
+              '<!-- dependabot-hardening-gate -->' \
+              '### Dependabot Hardening Gate: Held After Workflow Error (`gate-error`)' \
+              "Automated approval, \`TunnelSentinel / Code Review\` exemption, and auto-merge were **withheld or disarmed** because a workflow step failed while evaluating commit \`${HEAD_SHA:0:7}\`." \
+              "**Next step:** Inspect the [workflow run logs](${RUN_URL}), review the diff manually, and run \`TunnelSentinel\` (\`/provide-codereview\`) or re-run the workflow once resolved." \
+              > "$comment_file"
+          fi
+
+          # Post or update one idempotent diagnostic comment on the PR
+          existing_id=$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- dependabot-hardening-gate -->"))) | .id' | head -n 1 || true)
+          if [ -n "$existing_id" ]; then
+            gh api --method PATCH "repos/${REPO}/issues/comments/${existing_id}" \
+              -F body=@"$comment_file" >/dev/null
+          else
+            gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file "$comment_file"
+          fi
+        env:
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GATE_OUTCOME: ${{ steps.gate.outcome }}
+          GATE_ELIGIBLE: ${{ steps.gate.outputs.eligible }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

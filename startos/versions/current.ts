@@ -1,18 +1,18 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '1.0.0:2',
+  version: '1.0.0:3',
   releaseNotes: {
     en_US:
-      'Upgrade the container runtime to Alpine 3.21 and distrust compromised eMudhra (emSign) root CAs.',
+      'Requires StartOS 0.4.3. Pay Invoice tasks work with the current LND, Core Lightning and Eclair releases. `verify.sh` always shows the IPv6 checks.',
     es_ES:
-      'Actualiza el entorno de contenedor a Alpine 3.21 y revoca la confianza en las CA raíz comprometidas de eMudhra (emSign).',
+      'Requiere StartOS 0.4.3. Las tareas de pago de facturas funcionan con las versiones actuales de LND, Core Lightning y Eclair. `verify.sh` siempre muestra las comprobaciones de IPv6.',
     de_DE:
-      'Aktualisiert die Container-Laufzeitumgebung auf Alpine 3.21 und entzieht kompromittierten eMudhra (emSign) Root-CAs das Vertrauen.',
+      'Erfordert StartOS 0.4.3. Aufgaben zum Bezahlen von Rechnungen funktionieren mit den aktuellen Versionen von LND, Core Lightning und Eclair. `verify.sh` zeigt die IPv6-Prüfschritte immer an.',
     pl_PL:
-      'Aktualizuje środowisko kontenera do Alpine 3.21 i wycofuje zaufanie dla skompromitowanych głównych urzędów certyfikacji eMudhra (emSign).',
+      'Wymaga StartOS 0.4.3. Zadania opłacania faktur działają z aktualnymi wersjami LND, Core Lightning i Eclair. `verify.sh` zawsze wyświetla kroki weryfikacji IPv6.',
     fr_FR:
-      'Met à niveau l’environnement d’exécution du conteneur vers Alpine 3.21 et révoque la confiance accordée aux autorités de certification racines eMudhra (emSign) compromises.',
+      'Nécessite StartOS 0.4.3. Les tâches de paiement de factures fonctionnent avec les versions actuelles de LND, Core Lightning et Eclair. `verify.sh` affiche toujours les vérifications IPv6.',
   },
   migrations: {
     up: async ({ effects }) => {},

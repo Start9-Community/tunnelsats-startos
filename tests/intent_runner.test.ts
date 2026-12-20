@@ -1,4 +1,4 @@
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { testMetaLock, useTestMetaLock } from './metaLockSupport'
 import { execFileSync } from 'node:child_process'
@@ -27,9 +27,8 @@ import {
 } from '../startos/actions/renewSubscription'
 import { startBandwidthReset } from '../startos/actions/resetBandwidth'
 import {
-  dashboardIntentResultsShape,
+  dashboardIntentResults,
   dashboardIntentsShape,
-  type DashboardIntentResult,
   type DashboardIntentResultsFile,
   type DashboardIntentsFile,
 } from '../startos/fileModels/dashboardIntents'
@@ -39,7 +38,6 @@ import {
   processDashboardIntents,
   purchaseInputFromIntent,
   renewalInputFromIntent,
-  resultPatch,
   runDashboardIntents,
   sanitizeIntentError,
   type IntentRunnerOps,
@@ -734,7 +732,16 @@ test('runDashboardIntents records sanitized failure messages and redacts payment
   )
 })
 
-test('real FileHelper models persist invoice metadata and intent results cleanly', async () => {
+function useIntentResultsFile(
+  t: TestContext,
+  file: typeof dashboardIntentResults,
+) {
+  t.mock.method(dashboardIntentResults, 'read', file.read.bind(file))
+  t.mock.method(dashboardIntentResults, 'update', file.update.bind(file))
+  t.mock.method(dashboardIntentResults, 'merge', file.merge.bind(file))
+}
+
+test('real FileHelper models persist invoice metadata and intent results cleanly', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'intents-'))
   try {
     const metaFile = FileHelper.json(join(dir, 'meta.json'), metaShape)
@@ -742,10 +749,27 @@ test('real FileHelper models persist invoice metadata and intent results cleanly
       join(dir, 'dashboard-intents.json'),
       dashboardIntentsShape,
     )
-    const resultsFile = FileHelper.json(
+    const resultsFile = dashboardIntentResults.withPath(
       join(dir, 'dashboard-intent-results.json'),
-      dashboardIntentResultsShape,
     )
+    useIntentResultsFile(t, resultsFile)
+    await resultsFile.write({} as never, {
+      buy: {
+        id: 'earlier-buy',
+        kind: 'buy',
+        status: 'failed',
+        createdAt: inMs(-2_000),
+        updatedAt: inMs(-1_000),
+        error: 'upstream failed',
+      },
+      reset: {
+        id: 'earlier-reset',
+        kind: 'reset',
+        status: 'succeeded',
+        createdAt: inMs(-2_000),
+        updatedAt: inMs(-1_000),
+      },
+    })
 
     await intentsFile.write({} as never, {
       buy: {
@@ -764,9 +788,6 @@ test('real FileHelper models persist invoice metadata and intent results cleanly
     const outcomes = await processDashboardIntents({} as never, {
       now: () => NOW,
       readIntents: () => intentsFile.read().once(),
-      readResults: () => resultsFile.read().once(),
-      writeResult: (kind, result: DashboardIntentResult) =>
-        resultsFile.merge({} as never, { [kind]: result }),
       runBuy: async (intent) => {
         const res = await startPurchase(
           {} as never,
@@ -827,6 +848,8 @@ test('real FileHelper models persist invoice metadata and intent results cleanly
     assert.equal(savedResults?.buy?.id, 'buy-real-1')
     assert.equal(savedResults?.buy?.status, 'succeeded')
     assert.equal(savedResults?.buy?.targetNode, 'eclair')
+    assert.equal(savedResults?.buy?.error, undefined)
+    assert.equal(savedResults?.reset?.id, 'earlier-reset')
     assert.equal(raised.length, 1)
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -850,7 +873,7 @@ function bridgePython(dataDir: string, body: string): string {
   })
 }
 
-test('bridge.py intents parse in the runner and its results read back in bridge.py', async () => {
+test('bridge.py intents parse in the runner and its results read back in bridge.py', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'intent-contract-'))
   try {
     const kp = generateWireguardKeypair()
@@ -892,17 +915,13 @@ test('bridge.py intents parse in the runner and its results read back in bridge.
       join(dir, 'dashboard-intents.json'),
       dashboardIntentsShape,
     )
-    const resultsFile = FileHelper.json(
+    const resultsFile = dashboardIntentResults.withPath(
       join(dir, 'dashboard-intent-results.json'),
-      dashboardIntentResultsShape,
     )
+    useIntentResultsFile(t, resultsFile)
     const inputs: Record<string, unknown> = {}
-    const outcomes = await runDashboardIntents({
-      now: () => new Date(),
+    const outcomes = await processDashboardIntents({} as never, {
       readIntents: () => intentsFile.read().once(),
-      readResults: () => resultsFile.read().once(),
-      writeResult: (kind, result) =>
-        resultsFile.merge({} as never, resultPatch(kind, result)),
       runBuy: async (intent, run) => {
         inputs.buy = purchaseInputFromIntent(intent, undefined, run)
         return { paymentHash: ORDER_HASH, targetNode: 'cln', reused: false }
@@ -947,43 +966,36 @@ test('bridge.py intents parse in the runner and its results read back in bridge.
   }
 })
 
-test('resultPatch replaces a result slot without carrying over old fields', async () => {
+test('an unreadable results file blocks recent dashboard requests', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'intent-results-'))
-  try {
-    const resultsFile = FileHelper.json(
-      join(dir, 'dashboard-intent-results.json'),
-      dashboardIntentResultsShape,
-    )
-    await resultsFile.merge(
-      {} as never,
-      resultPatch('reset', {
-        id: 'reset-1',
-        kind: 'reset',
-        status: 'failed',
-        createdAt: inMs(-2_000),
-        updatedAt: inMs(-1_000),
-        paymentHash: RESET_HASH,
-        error: 'upstream failed',
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const resultsFile = dashboardIntentResults.withPath(join(dir, 'results.json'))
+  const malformed = '{"buy":'
+  writeFileSync(resultsFile.path, malformed)
+  useIntentResultsFile(t, resultsFile)
+  const runBuy = t.mock.fn(async () => ({
+    paymentHash: ORDER_HASH,
+    targetNode: 'lnd' as const,
+    reused: false,
+  }))
+  await assert.rejects(
+    processDashboardIntents({} as never, {
+      now: () => NOW,
+      readIntents: async () => ({
+        buy: {
+          id: 'recent-buy',
+          kind: 'buy',
+          createdAt: inMs(-1_000),
+          serverId: 'eu-de',
+          duration: '1m',
+        },
       }),
-    )
-    await resultsFile.merge(
-      {} as never,
-      resultPatch('reset', {
-        id: 'reset-2',
-        kind: 'reset',
-        status: 'processing',
-        createdAt: inMs(0),
-        updatedAt: inMs(0),
-      }),
-    )
-    const saved = await resultsFile.read().once()
-    assert.equal(saved?.reset?.id, 'reset-2')
-    assert.equal(saved?.reset?.status, 'processing')
-    assert.equal(saved?.reset?.error, undefined)
-    assert.equal(saved?.reset?.paymentHash, undefined)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
+      runBuy,
+    }),
+    SyntaxError,
+  )
+  assert.equal(runBuy.mock.callCount(), 0)
+  assert.equal(readFileSync(resultsFile.path, 'utf8'), malformed)
 })
 
 test('unsettledUntil protects unpaid records without a stored invoice and fails closed without a time', () => {

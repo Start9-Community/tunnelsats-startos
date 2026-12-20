@@ -33,7 +33,8 @@ export const metaShape = z.looseObject({
    */
   expirySource: z.literal('api').optional().catch(undefined),
   publicKey: z.string().optional().catch(undefined),
-  lastSync: z.string().optional(),
+  /** Null for a saved configuration awaiting its first status sync. */
+  lastSync: z.string().nullish(),
   syncSuccess: z.boolean().optional(),
   syncError: z.string().optional().nullable(),
   serverDomain: z.string().optional(),

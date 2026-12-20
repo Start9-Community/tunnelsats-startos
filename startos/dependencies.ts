@@ -100,7 +100,6 @@ export interface SubscriptionMeta {
   expiresAt?: string
   expirySource?: 'api'
   publicKey?: string
-  lastSync?: string
   syncSuccess?: boolean
   syncError?: string | null
   serverDomain?: string

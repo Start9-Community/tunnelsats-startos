@@ -124,17 +124,14 @@ healthy_service() {
 }
 
 @test "verify.sh never lets a failed IPv6 probe pass as isolation" {
-    # A DNS failure or an unreachable probe service also makes curl fail;
-    # only a refused connect (or the kernel's blackhole route) shows that
-    # IPv6 cannot leave outside the tunnel.
     healthy_service lnd
     run "$REPO_ROOT/verify.sh"
+    [[ "$output" =~ "ip -6 rule" ]]
     [[ "$output" =~ "ip -6 route show table 51820" ]]
     [[ "$output" =~ "blackhole default" ]]
-    [[ "$output" =~ "curl -6 -sS --max-time 5 https://ifconfig.me" ]]
-    [[ "$output" =~ "Could not resolve host" ]]
-    [[ "$output" =~ "any other error: NOT verified" ]]
-    refute_match 'curl -6 -s --max-time|must fail'
+    [[ "$output" =~ "curl -6 -fsS --max-time 5 https://ifconfig.me" ]]
+    [[ "$output" =~ "Any curl error (including exit 7) or unexpected IP: NOT verified" ]]
+    refute_match 'no IPv6 egress|must fail'
 }
 
 # Config as the handoff reads it: config.json's tunnelsats-conf, whose
@@ -248,11 +245,10 @@ EOF
     [[ "$output" =~ "ip -6 route show table 51820" ]]
     [[ "$output" =~ "blackhole default" ]]
     [[ "$output" =~ "default dev wg0" ]]
-    [[ "$output" =~ "curl -6 -sS --max-time 5 https://ifconfig.me" ]]
+    [[ "$output" =~ "curl -6 -fsS --max-time 5 https://ifconfig.me" ]]
     [[ "$output" =~ "tunneled via wg0" ]]
     [[ "$output" =~ "home ISP IPv6" ]]
-    [[ "$output" =~ "Could not resolve host" ]]
-    [[ "$output" =~ "any other error: NOT verified" ]]
+    [[ "$output" =~ "Any curl error (including exit 7) or unexpected IP: NOT verified" ]]
     refute_match 'Allow Home IPv6 Coexistence|leaves via your home ISP'
 }
 
@@ -275,5 +271,5 @@ EOF
     [[ "$output" =~ "Allow IPv6 Endpoint is ON" ]]
     [[ "$output" =~ "ip -6 route show table 51820" ]]
     [[ "$output" =~ "blackhole default" ]]
-    [[ "$output" =~ "curl -6 -sS --max-time 5 https://ifconfig.me" ]]
+    [[ "$output" =~ "curl -6 -fsS --max-time 5 https://ifconfig.me" ]]
 }

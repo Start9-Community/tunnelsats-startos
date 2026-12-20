@@ -73,12 +73,15 @@ export const dashboardIntentResultShape = z.looseObject({
 
 /**
  * Written only by the TypeScript intent runner (startos/intentRunner.ts);
- * read only by bridge.py (get_dashboard and POST /api/intents).
+ * read by both the intent runner (to avoid re-dispatching completed intents)
+ * and bridge.py (get_dashboard and POST /api/intents). Slots fail closed
+ * without .catch(null) so a corrupt result record blocks dispatch instead of
+ * silently resetting to null.
  */
 export const dashboardIntentResultsShape = z.looseObject({
-  buy: dashboardIntentResultShape.optional().nullable().catch(null),
-  renew: dashboardIntentResultShape.optional().nullable().catch(null),
-  reset: dashboardIntentResultShape.optional().nullable().catch(null),
+  buy: dashboardIntentResultShape.optional().nullable(),
+  renew: dashboardIntentResultShape.optional().nullable(),
+  reset: dashboardIntentResultShape.optional().nullable(),
 })
 
 export type DashboardIntentKind = 'buy' | 'renew' | 'reset'

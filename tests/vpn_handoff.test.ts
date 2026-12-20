@@ -4,6 +4,12 @@ import { isDeepStrictEqual } from 'node:util'
 import {
   planClearnetVpnTasks,
   readNodeVpnState,
+  readNodeVpnStateFromTasks,
+  isOffTaskEntry,
+  clearnetVpnReplayId,
+  clearnetVpnOffReplayId,
+  previousNodes,
+  handedOverTarget,
   executeClearnetVpnPlan,
   nextStateAfter,
   handoffProgress,
@@ -14,10 +20,17 @@ import {
   sameHandoffState,
   createHandoffQueue,
   type ClearnetVpnPlan,
+  type ClearnetVpnTaskEntry,
+  type PackageId,
   type VpnHandoffState,
 } from '../startos/vpnHandoff'
+import { readNodeVpnStates } from '../startos/handoffIO'
 import { generateWireguardKeypair } from '../startos/keygen'
-import { getTargetVpnConfig } from '../startos/dependencies'
+import {
+  createClearnetVpnOps,
+  getDependenciesForConfig,
+  getTargetVpnConfig,
+} from '../startos/dependencies'
 
 /** The fields every plan test asserts on; handedOutKeys has its own tests. */
 const core = (s: VpnHandoffState) => ({
@@ -307,8 +320,8 @@ test('switching away and back before the previous node turned off never forces a
     installed: ALL_INSTALLED,
     nodeVpn: { lnd: 'on' },
   })
-  // lnd is the target again: its off-task is replaced by the on-task (same
-  // replay id) at once, and c-lightning never received anything.
+  // lnd is the target again: raiseOn clears its off-task replay ID and raises
+  // the on-task at once, and c-lightning never received anything.
   assert.equal(back.on?.packageId, 'lnd')
   assert.equal(back.held, null)
   assert.deepEqual(back.off, [])
@@ -996,4 +1009,910 @@ test('a port change during a node switch stays held until the previous node is o
   assert.deepEqual(plan.held, { packageId: 'c-lightning', waitingFor: ['lnd'] })
   assert.deepEqual(plan.off, ['lnd'])
   assert.deepEqual(core(plan.next), { activeTarget: null, pendingOff: ['lnd'] })
+})
+
+// --- StartOS 0.4.3 task-based VPN state reading (no cross-service getInput)
+
+function makeOffTaskEntry(
+  packageId: PackageId,
+  active: boolean,
+  overrides: Partial<NonNullable<ClearnetVpnTaskEntry['task']>> = {},
+): ClearnetVpnTaskEntry {
+  return {
+    active,
+    task: {
+      packageId,
+      actionId: 'clearnet-vpn',
+      when: { condition: 'input-not-matches', once: false },
+      input: buildOffTaskInput(),
+      ...overrides,
+    },
+  }
+}
+
+function makeOnTaskEntry(
+  packageId: PackageId,
+  active: boolean,
+  conf = CONF,
+  announce = 'de2.tunnelsats.com:24556',
+): ClearnetVpnTaskEntry {
+  return {
+    active,
+    task: {
+      packageId,
+      actionId: 'clearnet-vpn',
+      when: { condition: 'input-not-matches', once: false },
+      input: buildOnTaskInput(conf, announce),
+    },
+  }
+}
+
+test('clearnetVpnOffReplayId is distinct from clearnetVpnReplayId for every node', () => {
+  for (const pkg of ['lnd', 'c-lightning', 'eclair'] as const) {
+    assert.equal(clearnetVpnReplayId(pkg), `${pkg}:clearnet-vpn`)
+    assert.equal(clearnetVpnOffReplayId(pkg), `${pkg}:clearnet-vpn:off`)
+    assert.notEqual(clearnetVpnReplayId(pkg), clearnetVpnOffReplayId(pkg))
+  }
+})
+
+test('isOffTaskEntry and readNodeVpnStateFromTasks classify verified off-tasks and never mistake an on-task for off', () => {
+  // New :off replay ID
+  const offInactive = makeOffTaskEntry('lnd', false)
+  const offActive = makeOffTaskEntry('lnd', true)
+  assert.equal(isOffTaskEntry('lnd', offInactive), true)
+  assert.equal(isOffTaskEntry('lnd', offActive), true)
+  assert.equal(
+    readNodeVpnStateFromTasks('lnd', {
+      [clearnetVpnOffReplayId('lnd')]: offInactive,
+    }),
+    'off',
+  )
+  assert.equal(
+    readNodeVpnStateFromTasks('lnd', {
+      [clearnetVpnOffReplayId('lnd')]: offActive,
+    }),
+    'on',
+  )
+
+  // Legacy 1.0.0:2/1.0.0:3 off-task at clearnet-vpn replay ID (self-heal)
+  assert.equal(
+    readNodeVpnStateFromTasks('c-lightning', {
+      [clearnetVpnReplayId('c-lightning')]: makeOffTaskEntry(
+        'c-lightning',
+        false,
+      ),
+    }),
+    'off',
+  )
+  assert.equal(
+    readNodeVpnStateFromTasks('c-lightning', {
+      [clearnetVpnReplayId('c-lightning')]: makeOffTaskEntry(
+        'c-lightning',
+        true,
+      ),
+    }),
+    'on',
+  )
+
+  // CRITICAL: a satisfied ON-task (active: false) must NEVER read as 'off'
+  const satisfiedOn = makeOnTaskEntry('lnd', false)
+  assert.equal(isOffTaskEntry('lnd', satisfiedOn), false)
+  assert.equal(
+    readNodeVpnStateFromTasks('lnd', {
+      [clearnetVpnReplayId('lnd')]: satisfiedOn,
+    }),
+    'unknown',
+  )
+  assert.equal(
+    readNodeVpnStateFromTasks('lnd', {
+      [clearnetVpnOffReplayId('lnd')]: satisfiedOn,
+    }),
+    'unknown',
+  )
+
+  // Dedicated :off entry takes precedence over a legacy key
+  assert.equal(
+    readNodeVpnStateFromTasks('lnd', {
+      [clearnetVpnReplayId('lnd')]: makeOffTaskEntry('lnd', false),
+      [clearnetVpnOffReplayId('lnd')]: makeOffTaskEntry('lnd', true),
+    }),
+    'on',
+  )
+
+  // Malformed :off entry fails closed instead of falling through to legacy key
+  assert.equal(
+    readNodeVpnStateFromTasks('lnd', {
+      [clearnetVpnReplayId('lnd')]: makeOffTaskEntry('lnd', false),
+      [clearnetVpnOffReplayId('lnd')]: satisfiedOn,
+    }),
+    'unknown',
+  )
+
+  // Missing or empty task maps fail closed
+  assert.equal(readNodeVpnStateFromTasks('lnd', null), 'unknown')
+  assert.equal(readNodeVpnStateFromTasks('lnd', undefined), 'unknown')
+  assert.equal(readNodeVpnStateFromTasks('lnd', {}), 'unknown')
+
+  // Reject wrong packageId, wrong actionId, bad trigger, or permissive accept
+  const rejected: ClearnetVpnTaskEntry[] = [
+    makeOffTaskEntry('eclair', false), // wrong packageId when checked for lnd
+    makeOffTaskEntry('lnd', false, { actionId: 'pay-invoice' }),
+    makeOffTaskEntry('lnd', false, { when: null }),
+    makeOffTaskEntry('lnd', false, {
+      when: { condition: 'input-not-matches', once: true },
+    }),
+    makeOffTaskEntry('lnd', false, { input: null }),
+    makeOffTaskEntry('lnd', false, {
+      input: {
+        kind: 'full',
+        accept: [{ config: null }],
+        set: { config: null },
+      },
+    }),
+    makeOffTaskEntry('lnd', false, {
+      input: {
+        kind: 'partial',
+        accept: [{ config: null }],
+        set: { config: '' },
+      },
+    }),
+    makeOffTaskEntry('lnd', false, {
+      input: { kind: 'partial', accept: [{ config: null }], set: {} },
+    }),
+    makeOffTaskEntry('lnd', false, {
+      input: { kind: 'partial', accept: [], set: { config: null } },
+    }),
+    makeOffTaskEntry('lnd', false, {
+      input: { kind: 'partial', accept: [{}], set: { config: null } },
+    }),
+    makeOffTaskEntry('lnd', false, {
+      input: {
+        kind: 'partial',
+        accept: [{ config: null }, { config: CONF }],
+        set: { config: null },
+      },
+    }),
+    makeOffTaskEntry('lnd', false, {
+      input: {
+        kind: 'partial',
+        accept: [{ config: null }, {}],
+        set: { config: null },
+      },
+    }),
+  ]
+  for (const entry of rejected) {
+    assert.equal(isOffTaskEntry('lnd', entry), false)
+    assert.equal(
+      readNodeVpnStateFromTasks('lnd', {
+        [clearnetVpnOffReplayId('lnd')]: entry,
+      }),
+      'unknown',
+    )
+  }
+})
+
+test('readNodeVpnStates reads from effects.checkDependencies and never calls effects.action.getInput', async () => {
+  let getInputCalls = 0
+  const checkCalls: (string[] | undefined)[] = []
+
+  const effects = {
+    action: {
+      getInput: async () => {
+        getInputCalls += 1
+        throw new Error(
+          'RPC error 38: action clearnet-vpn cannot be invoked directly by other services',
+        )
+      },
+    },
+    checkDependencies: async ({ packageIds }: { packageIds?: string[] }) => {
+      checkCalls.push(packageIds)
+      return [
+        {
+          packageId: 'lnd',
+          tasks: {
+            [clearnetVpnOffReplayId('lnd')]: makeOffTaskEntry('lnd', false),
+          },
+        },
+        {
+          packageId: 'c-lightning',
+          tasks: {
+            [clearnetVpnReplayId('c-lightning')]: makeOnTaskEntry(
+              'c-lightning',
+              false,
+            ),
+          },
+        },
+        // eclair intentionally absent (not in currentDependencies yet)
+      ]
+    },
+  } as never
+
+  assert.deepEqual(await readNodeVpnStates(effects, []), {})
+  assert.equal(checkCalls.length, 0)
+
+  const states = await readNodeVpnStates(effects, [
+    'lnd',
+    'c-lightning',
+    'eclair',
+    'lnd',
+  ])
+  assert.deepEqual(states, {
+    lnd: 'off',
+    'c-lightning': 'unknown',
+    eclair: 'unknown',
+  })
+  assert.deepEqual(checkCalls, [['lnd', 'c-lightning', 'eclair']])
+  assert.equal(getInputCalls, 0)
+
+  // Rejection from checkDependencies fails closed to 'unknown'
+  const failingEffects = {
+    action: {
+      getInput: async () => {
+        getInputCalls += 1
+        throw new Error('must not be called')
+      },
+    },
+    checkDependencies: async () => {
+      throw new Error('rpc timeout')
+    },
+  } as never
+  assert.deepEqual(await readNodeVpnStates(failingEffects, ['lnd', 'eclair']), {
+    lnd: 'unknown',
+    eclair: 'unknown',
+  })
+  assert.equal(getInputCalls, 0)
+})
+
+test('createClearnetVpnOps clears opposite replay IDs, uses :off for off-tasks, and clears both on retire', async () => {
+  const events: { op: string; args: unknown }[] = []
+  let getInputCalls = 0
+  const effects = {
+    action: {
+      getInput: async () => {
+        getInputCalls += 1
+        throw new Error('must not call getInput')
+      },
+      clearTasks: async (opts: { only: string[] }) => {
+        events.push({ op: 'clearTasks', args: opts })
+        return null
+      },
+      createTask: async (req: Record<string, unknown>) => {
+        events.push({ op: 'createTask', args: req })
+        return null
+      },
+    },
+  } as never
+
+  const ops = createClearnetVpnOps(effects)
+
+  await ops.raiseOff('lnd')
+  assert.equal(events.length, 2)
+  assert.deepEqual(events[0], {
+    op: 'clearTasks',
+    args: { only: ['lnd:clearnet-vpn'] },
+  })
+  assert.equal(events[1].op, 'createTask')
+  const offReq = events[1].args as Record<string, unknown>
+  assert.equal(offReq.packageId, 'lnd')
+  assert.equal(offReq.actionId, 'clearnet-vpn')
+  assert.equal(offReq.replayId, 'lnd:clearnet-vpn:off')
+  assert.equal(offReq.severity, 'important')
+  assert.deepEqual(offReq.when, { condition: 'input-not-matches', once: false })
+  assert.deepEqual(offReq.input, buildOffTaskInput())
+
+  events.length = 0
+  await ops.raiseOn({
+    packageId: 'c-lightning',
+    config: CONF,
+    announce: 'de2.tunnelsats.com:24556',
+  })
+  assert.equal(events.length, 2)
+  assert.deepEqual(events[0], {
+    op: 'clearTasks',
+    args: { only: ['c-lightning:clearnet-vpn:off'] },
+  })
+  assert.equal(events[1].op, 'createTask')
+  const onReq = events[1].args as Record<string, unknown>
+  assert.equal(onReq.packageId, 'c-lightning')
+  assert.equal(onReq.actionId, 'clearnet-vpn')
+  assert.equal(onReq.replayId, 'c-lightning:clearnet-vpn')
+  assert.equal(onReq.severity, 'important')
+  assert.deepEqual(onReq.when, { condition: 'input-not-matches', once: false })
+  assert.deepEqual(
+    onReq.input,
+    buildOnTaskInput(CONF, 'de2.tunnelsats.com:24556'),
+  )
+
+  events.length = 0
+  await ops.clear('eclair')
+  assert.deepEqual(events, [
+    {
+      op: 'clearTasks',
+      args: { only: ['eclair:clearnet-vpn', 'eclair:clearnet-vpn:off'] },
+    },
+  ])
+  assert.equal(getInputCalls, 0)
+
+  // If clearing the opposite replay ID fails, createTask is never called
+  let createdOnFailure = 0
+  const failingClearOps = createClearnetVpnOps({
+    action: {
+      clearTasks: async () => {
+        throw new Error('clear failed')
+      },
+      createTask: async () => {
+        createdOnFailure += 1
+        return null
+      },
+    },
+  } as never)
+  await assert.rejects(() => failingClearOps.raiseOff('lnd'), /clear failed/)
+  await assert.rejects(
+    () =>
+      failingClearOps.raiseOn({
+        packageId: 'lnd',
+        config: CONF,
+        announce: 'de2.tunnelsats.com:24556',
+      }),
+    /clear failed/,
+  )
+  assert.equal(createdOnFailure, 0)
+})
+
+// --- Full multi-step convergence simulator for StartOS 0.4.3
+
+interface SimulatedNode {
+  installed: boolean
+  running: boolean
+  /** Models action.rs:402-405 where uninitialized nodes return active = None. */
+  uninitialized?: boolean
+  vpnInput: { config: string | null; announce: string | null }
+}
+
+function matchesPartialAccept(
+  current: Record<string, unknown>,
+  accept: readonly Record<string, unknown>[],
+): boolean {
+  return accept.some((candidate) =>
+    Object.entries(candidate).every(([k, v]) =>
+      isDeepStrictEqual(current[k], v),
+    ),
+  )
+}
+
+function createStartOs043Harness(
+  initialNodes: Record<PackageId, SimulatedNode>,
+) {
+  const nodes: Record<PackageId, SimulatedNode> = {
+    lnd: { ...initialNodes.lnd, vpnInput: { ...initialNodes.lnd.vpnInput } },
+    'c-lightning': {
+      ...initialNodes['c-lightning'],
+      vpnInput: { ...initialNodes['c-lightning'].vpnInput },
+    },
+    eclair: {
+      ...initialNodes.eclair,
+      vpnInput: { ...initialNodes.eclair.vpnInput },
+    },
+  }
+  const tasks: Record<string, ClearnetVpnTaskEntry> = {}
+  let currentDependencies = new Set<PackageId>()
+  let state: VpnHandoffState | null = null
+  let getInputCalls = 0
+  let recheckRequests = 0
+
+  const evaluateTaskActive = (
+    pkg: PackageId,
+    replayId: string,
+    task: NonNullable<ClearnetVpnTaskEntry['task']>,
+  ): boolean => {
+    const node = nodes[pkg]
+    if (node.uninitialized) {
+      // Exact StartOS action.rs:402-405 semantics: inherit existing entry.active
+      // at the SAME replayId if present; otherwise default to active: true.
+      const existing = tasks[replayId]
+      return existing ? existing.active : true
+    }
+    if (
+      task.when?.condition === 'input-not-matches' &&
+      task.input?.kind === 'partial' &&
+      Array.isArray(task.input.accept)
+    ) {
+      return !matchesPartialAccept(
+        node.vpnInput,
+        task.input.accept as Record<string, unknown>[],
+      )
+    }
+    return true
+  }
+
+  const effects = {
+    action: {
+      getInput: async ({ packageId }: { packageId: string }) => {
+        getInputCalls += 1
+        throw new Error(
+          `RPC error 38: action clearnet-vpn of ${packageId} cannot be invoked directly by other services`,
+        )
+      },
+      createTask: async (req: {
+        replayId: string
+        packageId: PackageId
+        actionId: string
+        when?: { condition: string; once?: boolean } | null
+        input?: {
+          kind: string
+          accept: Record<string, unknown>[]
+          set: Record<string, unknown>
+        } | null
+      }) => {
+        const task: NonNullable<ClearnetVpnTaskEntry['task']> = {
+          packageId: req.packageId,
+          actionId: req.actionId,
+          when: req.when
+            ? { condition: req.when.condition, once: req.when.once ?? false }
+            : null,
+          input: req.input ?? null,
+        }
+        tasks[req.replayId] = {
+          task,
+          active: evaluateTaskActive(req.packageId, req.replayId, task),
+        }
+        return null
+      },
+      clearTasks: async (opts: { only: string[] }) => {
+        for (const id of opts.only) {
+          delete tasks[id]
+        }
+        return null
+      },
+    },
+    checkDependencies: async ({ packageIds }: { packageIds?: string[] }) => {
+      const requested = packageIds ?? [...currentDependencies]
+      return requested
+        .filter((p): p is PackageId => currentDependencies.has(p as PackageId))
+        .map((p) => {
+          const pkgTasks: Record<string, ClearnetVpnTaskEntry> = {}
+          for (const [replayId, entry] of Object.entries(tasks)) {
+            if (entry.task?.packageId === p) {
+              pkgTasks[replayId] = entry
+            }
+          }
+          return { packageId: p, tasks: pkgTasks }
+        })
+    },
+  } as never
+
+  const installedPackages = (): PackageId[] =>
+    (['lnd', 'c-lightning', 'eclair'] as PackageId[]).filter(
+      (p) => nodes[p].installed,
+    )
+
+  const syncDependencies = (
+    config: Parameters<typeof getDependenciesForConfig>[0],
+  ) => {
+    const deps = getDependenciesForConfig(config, state?.pendingOff ?? [])
+    currentDependencies = new Set(
+      Object.keys(deps).filter(
+        (k): k is PackageId =>
+          k === 'lnd' || k === 'c-lightning' || k === 'eclair',
+      ),
+    )
+  }
+
+  const runHandoffInit = async (
+    config: Parameters<typeof getTargetVpnConfig>[0],
+  ) => {
+    const installed = installedPackages()
+    const desiredCfg = getTargetVpnConfig(config)
+    const nodesToCheck = previousNodes(
+      state,
+      installed,
+      handedOverTarget(desiredCfg),
+    )
+    const nodeVpn = await readNodeVpnStates(effects, nodesToCheck)
+    const plan = planClearnetVpnTasks({
+      desired: desiredCfg,
+      state,
+      installed,
+      nodeVpn,
+    })
+    const outcome = await executeClearnetVpnPlan(
+      plan,
+      createClearnetVpnOps(effects),
+    )
+    const next = nextStateAfter(plan, outcome)
+    if (!sameHandoffState(state, next)) {
+      state = next
+    }
+    syncDependencies(config)
+    return { plan, outcome, state }
+  }
+
+  const pollHealthCheck = async () => {
+    const before = recheckRequests
+    const progress = await runHandoffRecheck({
+      readState: async () => state,
+      readInstalled: async () => installedPackages(),
+      readNodeVpn: (pkgList) => readNodeVpnStates(effects, pkgList),
+      requestRecheck: async () => {
+        recheckRequests += 1
+      },
+    })
+    return { progress, requestedRecheck: recheckRequests > before }
+  }
+
+  const acceptTask = (replayId: string) => {
+    const entry = tasks[replayId]
+    assert.ok(entry?.task?.packageId, `missing task ${replayId}`)
+    const pkg = entry.task.packageId as PackageId
+    const set = (entry.task.input?.set ?? {}) as Record<string, string | null>
+    const submitted = startosFormSubmission(set)
+    nodes[pkg].vpnInput = {
+      config: submitted.config ?? null,
+      announce: submitted.announce ?? null,
+    }
+    nodes[pkg].uninitialized = false
+    for (const [id, existing] of Object.entries(tasks)) {
+      if (existing.task?.packageId === pkg) {
+        existing.active = evaluateTaskActive(pkg, id, existing.task)
+      }
+    }
+  }
+
+  return {
+    nodes,
+    tasks,
+    getState: () => state,
+    setState: (next: VpnHandoffState | null) => {
+      state = next
+    },
+    syncDependencies,
+    getDependencies: () => new Set(currentDependencies),
+    getInputCalls: () => getInputCalls,
+    runHandoffInit,
+    pollHealthCheck,
+    acceptTask,
+  }
+}
+
+test('StartOS 0.4.3 convergence: fresh multi-node install with stopped inactive nodes resolves without RPC-38', async () => {
+  const kp = generateWireguardKeypair()
+  const conf = portConf(kp.privateKey, 24556)
+  const config = {
+    enabled: true,
+    'target-node': 'lnd' as const,
+    'tunnelsats-conf': conf,
+  }
+  const h = createStartOs043Harness({
+    lnd: {
+      installed: true,
+      running: true,
+      vpnInput: { config: null, announce: null },
+    },
+    'c-lightning': {
+      installed: true,
+      running: false, // stopped node!
+      vpnInput: { config: null, announce: null },
+    },
+    eclair: {
+      installed: true,
+      running: false, // stopped node!
+      vpnInput: { config: null, announce: null },
+    },
+  })
+
+  // Run 1: no vpn-handoff.json, inactive nodes not in currentDependencies yet
+  const run1 = await h.runHandoffInit(config)
+  assert.equal(run1.plan.on, null)
+  assert.deepEqual(run1.plan.off, ['c-lightning', 'eclair'])
+  assert.equal(h.tasks['c-lightning:clearnet-vpn:off']?.active, false)
+  assert.equal(h.tasks['eclair:clearnet-vpn:off']?.active, false)
+  assert.deepEqual(
+    h.getDependencies(),
+    new Set(['lnd', 'c-lightning', 'eclair']),
+  )
+
+  // Health check polls once: sees both stopped nodes are already off -> requests recheck
+  const poll = await h.pollHealthCheck()
+  assert.equal(poll.requestedRecheck, true)
+  assert.deepEqual(poll.progress.waitingFor, [])
+  assert.deepEqual(poll.progress.resolved, ['c-lightning', 'eclair'])
+
+  // Run 2: retires inactive nodes and releases LND's on-task
+  const run2 = await h.runHandoffInit(config)
+  assert.equal(run2.plan.on?.packageId, 'lnd')
+  assert.deepEqual(run2.plan.retire, ['c-lightning', 'eclair'])
+  assert.equal(h.tasks['c-lightning:clearnet-vpn:off'], undefined)
+  assert.equal(h.tasks['eclair:clearnet-vpn:off'], undefined)
+  assert.equal(h.tasks['lnd:clearnet-vpn']?.active, true)
+  assert.deepEqual(core(h.getState()!), { activeTarget: 'lnd', pendingOff: [] })
+  assert.deepEqual(h.getDependencies(), new Set(['lnd']))
+  assert.equal(h.getInputCalls(), 0)
+})
+
+test('StartOS 0.4.3 convergence: target-node switch resists stale active inheritance and converges when previous node is stopped', async () => {
+  const kp = generateWireguardKeypair()
+  const conf = portConf(kp.privateKey, 24556)
+  const lndConfig = {
+    enabled: true,
+    'target-node': 'lnd' as const,
+    'tunnelsats-conf': conf,
+  }
+  const clnConfig = {
+    enabled: true,
+    'target-node': 'cln' as const,
+    'tunnelsats-conf': conf,
+  }
+  const h = createStartOs043Harness({
+    lnd: {
+      installed: true,
+      running: true,
+      vpnInput: { config: null, announce: null },
+    },
+    'c-lightning': {
+      installed: true,
+      running: true,
+      vpnInput: { config: null, announce: null },
+    },
+    eclair: {
+      installed: false,
+      running: false,
+      vpnInput: { config: null, announce: null },
+    },
+  })
+
+  // Bootstrap LND active and operator accepts LND on-task
+  await h.runHandoffInit(lndConfig)
+  await h.pollHealthCheck()
+  await h.runHandoffInit(lndConfig)
+  h.acceptTask('lnd:clearnet-vpn')
+  assert.equal(h.tasks['lnd:clearnet-vpn']?.active, false)
+
+  // Simulate lnd temporarily uninitialized right as user switches target to CLN:
+  // clearing lnd:clearnet-vpn + distinct :off replay ID prevents action.rs from
+  // inheriting active: false from the satisfied on-task!
+  h.nodes.lnd.uninitialized = true
+  const switch1 = await h.runHandoffInit(clnConfig)
+  assert.equal(switch1.plan.on, null)
+  assert.deepEqual(switch1.plan.off, ['lnd'])
+  assert.equal(h.tasks['lnd:clearnet-vpn'], undefined)
+  assert.equal(h.tasks['lnd:clearnet-vpn:off']?.active, true)
+  assert.equal(h.tasks['c-lightning:clearnet-vpn'], undefined)
+
+  // While LND still runs the VPN, health check stays waiting and does not recheck
+  h.nodes.lnd.uninitialized = false
+  const waitingPoll = await h.pollHealthCheck()
+  assert.equal(waitingPoll.requestedRecheck, false)
+  assert.deepEqual(waitingPoll.progress.waitingFor, ['lnd'])
+
+  // Operator stops LND and accepts the off-task while LND is stopped
+  h.nodes.lnd.running = false
+  h.acceptTask('lnd:clearnet-vpn:off')
+  assert.equal(h.tasks['lnd:clearnet-vpn:off']?.active, false)
+
+  // Health check notices LND is off and triggers handoffInit
+  const resolvedPoll = await h.pollHealthCheck()
+  assert.equal(resolvedPoll.requestedRecheck, true)
+  assert.deepEqual(resolvedPoll.progress.resolved, ['lnd'])
+
+  // Final run clears LND tasks and raises CLN on-task
+  const switch2 = await h.runHandoffInit(clnConfig)
+  assert.equal(switch2.plan.on?.packageId, 'c-lightning')
+  assert.equal(h.tasks['lnd:clearnet-vpn'], undefined)
+  assert.equal(h.tasks['lnd:clearnet-vpn:off'], undefined)
+  assert.equal(h.tasks['c-lightning:clearnet-vpn']?.active, true)
+  assert.deepEqual(core(h.getState()!), {
+    activeTarget: 'c-lightning',
+    pendingOff: [],
+  })
+  assert.deepEqual(h.getDependencies(), new Set(['c-lightning']))
+  assert.equal(h.getInputCalls(), 0)
+})
+
+test('StartOS 0.4.3 self-heal: recovers boxes stuck on 1.0.0:3 with legacy off-tasks (both inactive and active)', async () => {
+  const kp = generateWireguardKeypair()
+  const conf = portConf(kp.privateKey, 24556)
+  const lndConfig = {
+    enabled: true,
+    'target-node': 'lnd' as const,
+    'tunnelsats-conf': conf,
+  }
+
+  // Case A: stuck 1.0.0:3 box where c-lightning legacy off-task is already active: false
+  const stuckInactive = createStartOs043Harness({
+    lnd: {
+      installed: true,
+      running: true,
+      vpnInput: { config: null, announce: null },
+    },
+    'c-lightning': {
+      installed: true,
+      running: false,
+      vpnInput: { config: null, announce: null },
+    },
+    eclair: {
+      installed: false,
+      running: false,
+      vpnInput: { config: null, announce: null },
+    },
+  })
+  stuckInactive.setState({
+    activeTarget: null,
+    pendingOff: ['c-lightning'],
+    handedOutKeys: [],
+  })
+  stuckInactive.syncDependencies(lndConfig)
+  stuckInactive.tasks['c-lightning:clearnet-vpn'] = makeOffTaskEntry(
+    'c-lightning',
+    false,
+  )
+
+  const healed = await stuckInactive.runHandoffInit(lndConfig)
+  assert.equal(healed.plan.on?.packageId, 'lnd')
+  assert.deepEqual(healed.plan.retire, ['c-lightning'])
+  assert.equal(stuckInactive.tasks['c-lightning:clearnet-vpn'], undefined)
+  assert.equal(stuckInactive.tasks['c-lightning:clearnet-vpn:off'], undefined)
+  assert.equal(stuckInactive.tasks['lnd:clearnet-vpn']?.active, true)
+  assert.deepEqual(core(stuckInactive.getState()!), {
+    activeTarget: 'lnd',
+    pendingOff: [],
+  })
+  assert.equal(stuckInactive.getInputCalls(), 0)
+
+  // Case B: stuck 1.0.0:3 box where c-lightning legacy off-task is still active: true
+  const stuckActive = createStartOs043Harness({
+    lnd: {
+      installed: true,
+      running: true,
+      vpnInput: { config: null, announce: null },
+    },
+    'c-lightning': {
+      installed: true,
+      running: true,
+      vpnInput: { config: conf.trim(), announce: 'de2.tunnelsats.com:24556' },
+    },
+    eclair: {
+      installed: false,
+      running: false,
+      vpnInput: { config: null, announce: null },
+    },
+  })
+  stuckActive.setState({
+    activeTarget: null,
+    pendingOff: ['c-lightning'],
+    handedOutKeys: [kp.publicKey],
+  })
+  stuckActive.syncDependencies(lndConfig)
+  stuckActive.tasks['c-lightning:clearnet-vpn'] = makeOffTaskEntry(
+    'c-lightning',
+    true,
+  )
+
+  // Run 1 migrates legacy replay ID to :off and keeps LND held
+  const migrated = await stuckActive.runHandoffInit(lndConfig)
+  assert.equal(migrated.plan.on, null)
+  assert.deepEqual(migrated.plan.off, ['c-lightning'])
+  assert.equal(stuckActive.tasks['c-lightning:clearnet-vpn'], undefined)
+  assert.equal(stuckActive.tasks['c-lightning:clearnet-vpn:off']?.active, true)
+
+  // Operator accepts :off task -> converges cleanly
+  stuckActive.acceptTask('c-lightning:clearnet-vpn:off')
+  const poll = await stuckActive.pollHealthCheck()
+  assert.equal(poll.requestedRecheck, true)
+  const done = await stuckActive.runHandoffInit(lndConfig)
+  assert.equal(done.plan.on?.packageId, 'lnd')
+  assert.equal(stuckActive.tasks['c-lightning:clearnet-vpn:off'], undefined)
+  assert.equal(stuckActive.tasks['lnd:clearnet-vpn']?.active, true)
+  assert.equal(stuckActive.getInputCalls(), 0)
+})
+
+test('StartOS 0.4.3 convergence: switching away and back clears the :off task and restores :on cleanly', async () => {
+  const kp = generateWireguardKeypair()
+  const conf = portConf(kp.privateKey, 24556)
+  const lndConfig = {
+    enabled: true,
+    'target-node': 'lnd' as const,
+    'tunnelsats-conf': conf,
+  }
+  const clnConfig = {
+    enabled: true,
+    'target-node': 'cln' as const,
+    'tunnelsats-conf': conf,
+  }
+  const h = createStartOs043Harness({
+    lnd: {
+      installed: true,
+      running: true,
+      vpnInput: { config: conf.trim(), announce: 'de2.tunnelsats.com:24556' },
+    },
+    'c-lightning': {
+      installed: true,
+      running: true,
+      vpnInput: { config: null, announce: null },
+    },
+    eclair: {
+      installed: false,
+      running: false,
+      vpnInput: { config: null, announce: null },
+    },
+  })
+  h.setState({
+    activeTarget: 'lnd',
+    pendingOff: [],
+    handedOutKeys: [kp.publicKey],
+  })
+  h.syncDependencies(lndConfig)
+  h.tasks['lnd:clearnet-vpn'] = makeOnTaskEntry('lnd', false, conf)
+
+  // Switch to CLN -> lnd gets :off task
+  await h.runHandoffInit(clnConfig)
+  assert.equal(h.tasks['lnd:clearnet-vpn'], undefined)
+  assert.equal(h.tasks['lnd:clearnet-vpn:off']?.active, true)
+
+  // Switch back to LND before accepting :off -> :off is cleared, :on restored and already satisfied
+  await h.runHandoffInit(lndConfig)
+  assert.equal(h.tasks['lnd:clearnet-vpn:off'], undefined)
+  assert.equal(h.tasks['lnd:clearnet-vpn']?.active, false)
+  assert.deepEqual(core(h.getState()!), { activeTarget: 'lnd', pendingOff: [] })
+  assert.equal(h.getInputCalls(), 0)
+})
+
+test('StartOS 0.4.3 convergence: switching away from a node that never accepted its on-task auto-converges without user action', async () => {
+  const kp = generateWireguardKeypair()
+  const conf = portConf(kp.privateKey, 24556)
+  const lndConfig = {
+    enabled: true,
+    'target-node': 'lnd' as const,
+    'tunnelsats-conf': conf,
+  }
+  const clnConfig = {
+    enabled: true,
+    'target-node': 'cln' as const,
+    'tunnelsats-conf': conf,
+  }
+  const h = createStartOs043Harness({
+    lnd: {
+      installed: true,
+      running: true,
+      vpnInput: { config: null, announce: null },
+    },
+    'c-lightning': {
+      installed: true,
+      running: true,
+      vpnInput: { config: null, announce: null },
+    },
+    eclair: {
+      installed: false,
+      running: false,
+      vpnInput: { config: null, announce: null },
+    },
+  })
+  // LND was activeTarget with an unaccepted on-task (config is still null)
+  h.setState({
+    activeTarget: 'lnd',
+    pendingOff: [],
+    handedOutKeys: [kp.publicKey],
+  })
+  h.syncDependencies(lndConfig)
+  h.tasks['lnd:clearnet-vpn'] = makeOnTaskEntry('lnd', true, conf)
+
+  // Switch to CLN: clears lnd:clearnet-vpn, raises lnd:clearnet-vpn:off which
+  // StartOS evaluates immediately to active: false (no prompt shown to user!)
+  const run1 = await h.runHandoffInit(clnConfig)
+  assert.equal(run1.plan.on, null)
+  assert.equal(h.tasks['lnd:clearnet-vpn'], undefined)
+  assert.equal(h.tasks['lnd:clearnet-vpn:off']?.active, false)
+
+  // Health check polls once -> resolves immediately -> Run 2 raises CLN on-task
+  const poll = await h.pollHealthCheck()
+  assert.equal(poll.requestedRecheck, true)
+  assert.deepEqual(poll.progress.resolved, ['lnd'])
+  const run2 = await h.runHandoffInit(clnConfig)
+  assert.equal(run2.plan.on?.packageId, 'c-lightning')
+  assert.equal(h.tasks['lnd:clearnet-vpn:off'], undefined)
+  assert.equal(h.tasks['c-lightning:clearnet-vpn']?.active, true)
+  assert.deepEqual(core(h.getState()!), {
+    activeTarget: 'c-lightning',
+    pendingOff: [],
+  })
+  assert.equal(h.getInputCalls(), 0)
 })

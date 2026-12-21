@@ -21,25 +21,26 @@
  * private keys) and stores `TaskEntry { task, active }` in TunnelSats's own
  * task map. `effects.checkDependencies({ packageIds })` returns that task map
  * once the node is in `currentDependencies`: `active: false` on a verified
- * off-task means `config` is `null` ('off'); `active: true` means a VPN is
- * configured ('on'); anything missing, unverified, or unreadable is 'unknown'
- * (fail closed, treated as 'on').
+ * `:off` task confirms `config` is `null` ('off'). An active task may not have
+ * been evaluated yet and does not confirm the node's VPN state ('unknown').
  *
  * On-tasks keep `<pkg>:clearnet-vpn` (`clearnetVpnReplayId`) while off-tasks
  * use `<pkg>:clearnet-vpn:off` (`clearnetVpnOffReplayId`). Separate replay
  * IDs prevent StartOS's `create_task` from inheriting a stale `active: false`
  * from a satisfied on-task if a target node is temporarily uninitialized.
- * `readNodeVpnStateFromTasks` also accepts a verified legacy off-task stored
- * at `<pkg>:clearnet-vpn` so boxes stuck on 1.0.0:2/1.0.0:3 self-heal on
- * upgrade, while never mistaking a satisfied on-task for 'off'.
+ * Legacy off-tasks at `<pkg>:clearnet-vpn` are replaced under the dedicated
+ * `:off` ID before they count, because a legacy off-task could have inherited
+ * `active: false` from a satisfied on-task while the node was unavailable.
  *
  * Limitation: because StartOS evaluates `config === null` host-side without
- * exposing the node's WireGuard config, the task-based reader cannot
- * distinguish a non-TunnelSats ('foreign') VPN from a TunnelSats tunnel on a
- * checked node. Once `vpn-handoff.json` exists, only nodes TunnelSats tracks
- * in `activeTarget` / `pendingOff` are checked. `handedOutKeys` continues to
- * be persisted in `vpn-handoff.json` for schema backward compatibility, and
- * `readNodeVpnState` / 'foreign' remain supported by the planner.
+ * exposing the node's WireGuard config, and shipped `lnd`/`c-lightning`/
+ * `eclair` packages do not currently expose a read-only tunnel-identity
+ * status, the task-based reader cannot distinguish a non-TunnelSats ('foreign')
+ * VPN from a TunnelSats tunnel on a checked node. Once `vpn-handoff.json`
+ * exists, only nodes TunnelSats tracks in `activeTarget` / `pendingOff` are
+ * checked. `handedOutKeys` continues to be persisted in `vpn-handoff.json` for
+ * schema backward compatibility, and `readNodeVpnState` / 'foreign' remain
+ * supported by the planner if a read-only identity status is added upstream.
  *
  * StartOS does not reap tasks that are not re-raised, and it hides tasks on
  * packages that are not current dependencies, so every node that still owes
@@ -394,13 +395,13 @@ export function isOffTaskEntry(
 }
 
 /**
- * Classifies a node's clearnet-vpn state strictly from TunnelSats's own
- * verified off-task entry in `effects.checkDependencies` results.
+ * Confirms whether a node's clearnet-vpn is off from TunnelSats's own
+ * dedicated `:off` task in `effects.checkDependencies` results.
  *
- * Checks `clearnetVpnOffReplayId(packageId)` first; when absent, also accepts
- * a verified legacy off-task at `clearnetVpnReplayId(packageId)` so boxes
- * already stuck on 1.0.0:2/1.0.0:3 self-heal on upgrade. Never treats an
- * on-task (even with `active: false`) as `'off'`.
+ * Legacy `<pkg>:clearnet-vpn` off-tasks are intentionally ignored so they are
+ * re-evaluated under `<pkg>:clearnet-vpn:off` first: under 1.0.0:2/1.0.0:3 a
+ * legacy off-task could inherit `active: false` from a satisfied on-task if
+ * the node was unavailable when created.
  */
 export function readNodeVpnStateFromTasks(
   packageId: PackageId,
@@ -408,21 +409,14 @@ export function readNodeVpnStateFromTasks(
     | Readonly<Record<string, ClearnetVpnTaskEntry | null | undefined>>
     | null
     | undefined,
-): NodeVpnState {
+): 'off' | 'unknown' {
   if (!isPlainRecord(tasks)) return 'unknown'
   const offKey = clearnetVpnOffReplayId(packageId)
-  if (Object.prototype.hasOwnProperty.call(tasks, offKey)) {
-    const entry = tasks[offKey]
-    if (!isOffTaskEntry(packageId, entry)) return 'unknown'
-    return entry.active ? 'on' : 'off'
-  }
-  const legacyKey = clearnetVpnReplayId(packageId)
-  if (Object.prototype.hasOwnProperty.call(tasks, legacyKey)) {
-    const entry = tasks[legacyKey]
-    if (!isOffTaskEntry(packageId, entry)) return 'unknown'
-    return entry.active ? 'on' : 'off'
-  }
-  return 'unknown'
+  if (!Object.prototype.hasOwnProperty.call(tasks, offKey)) return 'unknown'
+  const entry = tasks[offKey]
+  return isOffTaskEntry(packageId, entry) && entry.active === false
+    ? 'off'
+    : 'unknown'
 }
 
 /**

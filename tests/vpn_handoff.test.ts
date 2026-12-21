@@ -1071,18 +1071,17 @@ test('isOffTaskEntry and readNodeVpnStateFromTasks classify verified off-tasks a
     readNodeVpnStateFromTasks('lnd', {
       [clearnetVpnOffReplayId('lnd')]: offActive,
     }),
-    'on',
+    'unknown',
   )
 
-  // Legacy 1.0.0:2/1.0.0:3 off-task at clearnet-vpn replay ID (self-heal)
+  // Legacy 1.0.0:2/1.0.0:3 off-task at clearnet-vpn replay ID must never be
+  // trusted without re-evaluation under :off (it could have inherited
+  // active: false from a satisfied on-task while the node was uninitialized).
   assert.equal(
-    readNodeVpnStateFromTasks('c-lightning', {
-      [clearnetVpnReplayId('c-lightning')]: makeOffTaskEntry(
-        'c-lightning',
-        false,
-      ),
+    readNodeVpnStateFromTasks('lnd', {
+      [clearnetVpnReplayId('lnd')]: offInactive,
     }),
-    'off',
+    'unknown',
   )
   assert.equal(
     readNodeVpnStateFromTasks('c-lightning', {
@@ -1091,7 +1090,7 @@ test('isOffTaskEntry and readNodeVpnStateFromTasks classify verified off-tasks a
         true,
       ),
     }),
-    'on',
+    'unknown',
   )
 
   // CRITICAL: a satisfied ON-task (active: false) must NEVER read as 'off'
@@ -1116,7 +1115,7 @@ test('isOffTaskEntry and readNodeVpnStateFromTasks classify verified off-tasks a
       [clearnetVpnReplayId('lnd')]: makeOffTaskEntry('lnd', false),
       [clearnetVpnOffReplayId('lnd')]: makeOffTaskEntry('lnd', true),
     }),
-    'on',
+    'unknown',
   )
 
   // Malformed :off entry fails closed instead of falling through to legacy key
@@ -1708,7 +1707,7 @@ test('StartOS 0.4.3 convergence: target-node switch resists stale active inherit
   assert.equal(h.getInputCalls(), 0)
 })
 
-test('StartOS 0.4.3 self-heal: recovers boxes stuck on 1.0.0:3 with legacy off-tasks (both inactive and active)', async () => {
+test('StartOS 0.4.3 self-heal: verifies off again when replacing legacy tasks', async () => {
   const kp = generateWireguardKeypair()
   const conf = portConf(kp.privateKey, 24556)
   const lndConfig = {
@@ -1717,7 +1716,7 @@ test('StartOS 0.4.3 self-heal: recovers boxes stuck on 1.0.0:3 with legacy off-t
     'tunnelsats-conf': conf,
   }
 
-  // Case A: stuck 1.0.0:3 box where c-lightning legacy off-task is already active: false
+  // Case A: genuinely off node with a legacy 1.0.0:2/1.0.0:3 off-task
   const stuckInactive = createStartOs043Harness({
     lnd: {
       installed: true,
@@ -1746,6 +1745,15 @@ test('StartOS 0.4.3 self-heal: recovers boxes stuck on 1.0.0:3 with legacy off-t
     false,
   )
 
+  const reissued = await stuckInactive.runHandoffInit(lndConfig)
+  assert.equal(reissued.plan.on, null)
+  assert.equal(stuckInactive.tasks['c-lightning:clearnet-vpn'], undefined)
+  assert.equal(
+    stuckInactive.tasks['c-lightning:clearnet-vpn:off']?.active,
+    false,
+  )
+  assert.equal((await stuckInactive.pollHealthCheck()).requestedRecheck, true)
+
   const healed = await stuckInactive.runHandoffInit(lndConfig)
   assert.equal(healed.plan.on?.packageId, 'lnd')
   assert.deepEqual(healed.plan.retire, ['c-lightning'])
@@ -1758,8 +1766,9 @@ test('StartOS 0.4.3 self-heal: recovers boxes stuck on 1.0.0:3 with legacy off-t
   })
   assert.equal(stuckInactive.getInputCalls(), 0)
 
-  // Case B: stuck 1.0.0:3 box where c-lightning legacy off-task is still active: true
-  const stuckActive = createStartOs043Harness({
+  // Case B: legacy off-task inherited active: false while the node was
+  // unavailable even though the tunnel is still configured.
+  const staleLegacy = createStartOs043Harness({
     lnd: {
       installed: true,
       running: true,
@@ -1767,7 +1776,8 @@ test('StartOS 0.4.3 self-heal: recovers boxes stuck on 1.0.0:3 with legacy off-t
     },
     'c-lightning': {
       installed: true,
-      running: true,
+      running: false,
+      uninitialized: true,
       vpnInput: { config: conf.trim(), announce: 'de2.tunnelsats.com:24556' },
     },
     eclair: {
@@ -1776,33 +1786,36 @@ test('StartOS 0.4.3 self-heal: recovers boxes stuck on 1.0.0:3 with legacy off-t
       vpnInput: { config: null, announce: null },
     },
   })
-  stuckActive.setState({
+  staleLegacy.setState({
     activeTarget: null,
     pendingOff: ['c-lightning'],
     handedOutKeys: [kp.publicKey],
   })
-  stuckActive.syncDependencies(lndConfig)
-  stuckActive.tasks['c-lightning:clearnet-vpn'] = makeOffTaskEntry(
+  staleLegacy.syncDependencies(lndConfig)
+  staleLegacy.tasks['c-lightning:clearnet-vpn'] = makeOffTaskEntry(
     'c-lightning',
-    true,
+    false,
   )
 
-  // Run 1 migrates legacy replay ID to :off and keeps LND held
-  const migrated = await stuckActive.runHandoffInit(lndConfig)
+  const migrated = await staleLegacy.runHandoffInit(lndConfig)
   assert.equal(migrated.plan.on, null)
   assert.deepEqual(migrated.plan.off, ['c-lightning'])
-  assert.equal(stuckActive.tasks['c-lightning:clearnet-vpn'], undefined)
-  assert.equal(stuckActive.tasks['c-lightning:clearnet-vpn:off']?.active, true)
+  assert.equal(staleLegacy.tasks['lnd:clearnet-vpn'], undefined)
+  assert.equal(staleLegacy.tasks['c-lightning:clearnet-vpn'], undefined)
+  assert.equal(staleLegacy.tasks['c-lightning:clearnet-vpn:off']?.active, true)
+  const waiting = await staleLegacy.pollHealthCheck()
+  assert.equal(waiting.requestedRecheck, false)
+  assert.deepEqual(waiting.progress.waitingFor, ['c-lightning'])
 
-  // Operator accepts :off task -> converges cleanly
-  stuckActive.acceptTask('c-lightning:clearnet-vpn:off')
-  const poll = await stuckActive.pollHealthCheck()
+  staleLegacy.nodes['c-lightning'].uninitialized = false
+  staleLegacy.acceptTask('c-lightning:clearnet-vpn:off')
+  const poll = await staleLegacy.pollHealthCheck()
   assert.equal(poll.requestedRecheck, true)
-  const done = await stuckActive.runHandoffInit(lndConfig)
+  const done = await staleLegacy.runHandoffInit(lndConfig)
   assert.equal(done.plan.on?.packageId, 'lnd')
-  assert.equal(stuckActive.tasks['c-lightning:clearnet-vpn:off'], undefined)
-  assert.equal(stuckActive.tasks['lnd:clearnet-vpn']?.active, true)
-  assert.equal(stuckActive.getInputCalls(), 0)
+  assert.equal(staleLegacy.tasks['c-lightning:clearnet-vpn:off'], undefined)
+  assert.equal(staleLegacy.tasks['lnd:clearnet-vpn']?.active, true)
+  assert.equal(staleLegacy.getInputCalls(), 0)
 })
 
 test('StartOS 0.4.3 convergence: switching away and back clears the :off task and restores :on cleanly', async () => {

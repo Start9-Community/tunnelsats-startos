@@ -3,7 +3,6 @@ import { vpnHandoff } from './fileModels/vpnHandoff'
 import { handoffRecheck } from './fileModels/handoffRecheck'
 import {
   type PackageId,
-  type NodeVpnState,
   type HandoffProgress,
   readNodeVpnStateFromTasks,
   runHandoffRecheck,
@@ -22,16 +21,17 @@ type Effects = T.Effects
  * nodes, without exposing private keys) and stores `TaskEntry.active` in
  * TunnelSats's own task map.
  *
- * Packages not yet in `currentDependencies`, without a verified off-task entry,
- * or when `checkDependencies` rejects return `'unknown'` (fail-closed, treated
- * as `'on'` so `raiseOff` creates the off-task and `setupDependencies` adds
- * the node to `currentDependencies`).
+ * Only a verified dedicated `:off` task (`clearnetVpnOffReplayId`) with
+ * `active: false` returns `'off'`. Active, missing, unverified, or legacy
+ * tasks (and `checkDependencies` rejections) return `'unknown'` (fail-closed,
+ * so `raiseOff` creates or replaces the `:off` task and `setupDependencies`
+ * keeps the node in `currentDependencies`).
  */
 export async function readNodeVpnStates(
   effects: Effects,
   nodes: readonly PackageId[],
-): Promise<Partial<Record<PackageId, NodeVpnState>>> {
-  const states: Partial<Record<PackageId, NodeVpnState>> = {}
+): Promise<Partial<Record<PackageId, 'off' | 'unknown'>>> {
+  const states: Partial<Record<PackageId, 'off' | 'unknown'>> = {}
   if (nodes.length === 0) return states
   const uniqueNodes = [...new Set(nodes)]
   try {

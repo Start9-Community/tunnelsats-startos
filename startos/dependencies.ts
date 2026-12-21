@@ -21,6 +21,7 @@ import {
 import { payTaskReplayId } from './settlement'
 import { metaLockFor, type MetaLock } from './metaLock'
 import {
+  type ClearnetVpnOps,
   type PackageId,
   planClearnetVpnTasks,
   executeClearnetVpnPlan,
@@ -32,6 +33,7 @@ import {
   buildOnTaskInput,
   buildOffTaskInput,
   clearnetVpnReplayId,
+  clearnetVpnOffReplayId,
 } from './vpnHandoff'
 import { clearnetVpn as lndClearnetVpn } from 'lnd-startos/startos/actions/clearnetVpn'
 import { clearnetVpn as clnClearnetVpn } from 'cln-startos/startos/actions/clearnetVpn'
@@ -783,6 +785,61 @@ export async function raiseFallbackRenewalPayTask(params: {
   return true
 }
 
+/**
+ * Builds the StartOS task operations for the clearnet-vpn handoff.
+ *
+ * On-tasks use `clearnetVpnReplayId(pkg)` (`<pkg>:clearnet-vpn`) and off-tasks
+ * use the distinct `clearnetVpnOffReplayId(pkg)` (`<pkg>:clearnet-vpn:off`).
+ * Clearing the opposite replay ID first ensures an old task cannot linger and
+ * prevents StartOS's `create_task` from inheriting a stale `active: false`
+ * across task types if the target node is temporarily uninitialized. `clear`
+ * removes both replay IDs so legacy 1.0.0:2/1.0.0:3 off-tasks are retired too.
+ */
+export function createClearnetVpnOps(effects: T.Effects): ClearnetVpnOps {
+  return {
+    raiseOn: async (on) => {
+      await sdk.action.clearTask(effects, clearnetVpnOffReplayId(on.packageId))
+      await sdk.action.createTask(
+        effects,
+        on.packageId,
+        clearnetVpnActions[on.packageId],
+        'important',
+        {
+          replayId: clearnetVpnReplayId(on.packageId),
+          input: buildOnTaskInput(on.config, on.announce),
+          when: { condition: 'input-not-matches', once: false },
+          reason: i18n(
+            'Activate TunnelSats VPN tunnel and advertise clearnet endpoint to the Lightning Network',
+          ),
+        },
+      )
+    },
+    raiseOff: async (packageId) => {
+      await sdk.action.clearTask(effects, clearnetVpnReplayId(packageId))
+      await sdk.action.createTask(
+        effects,
+        packageId,
+        clearnetVpnActions[packageId],
+        'important',
+        {
+          replayId: clearnetVpnOffReplayId(packageId),
+          input: buildOffTaskInput(),
+          when: { condition: 'input-not-matches', once: false },
+          reason: i18n(
+            'Turn off the TunnelSats tunnel on this node. TunnelSats now routes a different node or has been switched off; the new node is asked to take over once this one is off.',
+          ),
+        },
+      )
+    },
+    clear: (packageId) =>
+      sdk.action.clearTask(
+        effects,
+        clearnetVpnReplayId(packageId),
+        clearnetVpnOffReplayId(packageId),
+      ),
+  }
+}
+
 async function handOffClearnetVpn(
   effects: T.Effects,
   config: Parameters<typeof getTargetVpnConfig>[0],
@@ -802,10 +859,7 @@ async function handOffClearnetVpn(
   const desired = getTargetVpnConfig(config)
   const nodes = previousNodes(state, installed, handedOverTarget(desired))
   await watchPreviousNodes(effects, nodes)
-  const nodeVpn = await readNodeVpnStates(effects, nodes, {
-    ownConf: config?.['tunnelsats-conf'],
-    handedOutKeys: state?.handedOutKeys ?? [],
-  })
+  const nodeVpn = await readNodeVpnStates(effects, nodes)
 
   const plan = planClearnetVpnTasks({ desired, state, installed, nodeVpn })
   if (plan.held) {
@@ -814,38 +868,10 @@ async function handOffClearnetVpn(
     )
   }
 
-  const outcome = await executeClearnetVpnPlan(plan, {
-    raiseOn: (on) =>
-      sdk.action.createTask(
-        effects,
-        on.packageId,
-        clearnetVpnActions[on.packageId],
-        'important',
-        {
-          input: buildOnTaskInput(on.config, on.announce),
-          when: { condition: 'input-not-matches', once: false },
-          reason: i18n(
-            'Activate TunnelSats VPN tunnel and advertise clearnet endpoint to the Lightning Network',
-          ),
-        },
-      ),
-    raiseOff: (packageId) =>
-      sdk.action.createTask(
-        effects,
-        packageId,
-        clearnetVpnActions[packageId],
-        'important',
-        {
-          input: buildOffTaskInput(),
-          when: { condition: 'input-not-matches', once: false },
-          reason: i18n(
-            'Turn off the TunnelSats tunnel on this node. TunnelSats now routes a different node or has been switched off; the new node is asked to take over once this one is off.',
-          ),
-        },
-      ),
-    clear: (packageId) =>
-      sdk.action.clearTask(effects, clearnetVpnReplayId(packageId)),
-  })
+  const outcome = await executeClearnetVpnPlan(
+    plan,
+    createClearnetVpnOps(effects),
+  )
   for (const f of outcome.failures) {
     console.error(
       `TunnelSats: clearnet-vpn ${f.op} task on ${f.packageId} failed (will retry): ${f.error}`,

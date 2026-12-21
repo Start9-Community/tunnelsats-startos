@@ -12,7 +12,10 @@ import {
   isKeyUnknown,
   getUnknownKeyTask,
 } from '../startos/dependencies'
-import { clearnetVpnReplayId } from '../startos/vpnHandoff'
+import {
+  clearnetVpnOffReplayId,
+  clearnetVpnReplayId,
+} from '../startos/vpnHandoff'
 import { generateWireguardKeypair } from '../startos/keygen'
 import { metaShape } from '../startos/fileModels/tunnelsatsMeta'
 import { resolvePayInvoice } from '../startos/actions/resolvePayInvoice'
@@ -326,6 +329,9 @@ test('every task key raised by released versions is retired, and no live key is'
     clearnetVpnReplayId('lnd'),
     clearnetVpnReplayId('c-lightning'),
     clearnetVpnReplayId('eclair'),
+    clearnetVpnOffReplayId('lnd'),
+    clearnetVpnOffReplayId('c-lightning'),
+    clearnetVpnOffReplayId('eclair'),
     'lnd:pay-invoice',
     'c-lightning:pay-invoice',
     'eclair:pay-invoice',

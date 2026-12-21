@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { FileHelper } from '@start9labs/start-sdk'
+import { FileHelper, z } from '@start9labs/start-sdk'
 import { ApiHttpError, bolt11AmountSats } from '../startos/apiClient'
 import {
   INVOICE_TTL_MS,
@@ -996,6 +996,201 @@ test('an unreadable results file blocks recent dashboard requests', async (t) =>
   )
   assert.equal(runBuy.mock.callCount(), 0)
   assert.equal(readFileSync(resultsFile.path, 'utf8'), malformed)
+})
+
+test('a structurally invalid result slot blocks dashboard dispatch without touching results', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'intent-invalid-slot-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const resultsFile = dashboardIntentResults.withPath(join(dir, 'results.json'))
+  useIntentResultsFile(t, resultsFile)
+
+  const cases: { label: string; payload: Record<string, unknown> }[] = [
+    {
+      label: 'completed buy result missing updatedAt',
+      payload: {
+        buy: {
+          id: 'recent-buy',
+          kind: 'buy',
+          status: 'succeeded',
+          createdAt: inMs(-5_000),
+        },
+      },
+    },
+    {
+      label: 'buy result with invalid status',
+      payload: {
+        buy: {
+          id: 'recent-buy',
+          kind: 'buy',
+          status: 'completed',
+          createdAt: inMs(-5_000),
+          updatedAt: inMs(-4_000),
+        },
+      },
+    },
+    {
+      label: 'renew result with invalid status',
+      payload: {
+        renew: {
+          id: 'recent-renew',
+          kind: 'renew',
+          status: 'done',
+          createdAt: inMs(-5_000),
+          updatedAt: inMs(-4_000),
+        },
+      },
+    },
+    {
+      label: 'reset result missing updatedAt',
+      payload: {
+        reset: {
+          id: 'recent-reset',
+          kind: 'reset',
+          status: 'succeeded',
+          createdAt: inMs(-5_000),
+        },
+      },
+    },
+  ]
+
+  for (const { label, payload } of cases) {
+    const raw = JSON.stringify(payload)
+    writeFileSync(resultsFile.path, raw)
+    const runBuy = t.mock.fn(async () => ({
+      paymentHash: ORDER_HASH,
+      targetNode: 'lnd' as const,
+      reused: false,
+    }))
+    const runRenew = t.mock.fn(async () => ({
+      paymentHash: RENEW_HASH,
+      targetNode: 'lnd' as const,
+      reused: false,
+    }))
+    const runReset = t.mock.fn(async () => ({
+      paymentHash: RESET_HASH,
+      targetNode: 'lnd' as const,
+      reused: false,
+    }))
+
+    await assert.rejects(
+      processDashboardIntents({} as never, {
+        now: () => NOW,
+        readIntents: async () => ({
+          buy: {
+            id: 'recent-buy',
+            kind: 'buy',
+            createdAt: inMs(-1_000),
+            serverId: 'eu-de',
+            duration: '1m',
+          },
+          renew: {
+            id: 'recent-renew',
+            kind: 'renew',
+            createdAt: inMs(-1_000),
+            duration: '1m',
+          },
+          reset: {
+            id: 'recent-reset',
+            kind: 'reset',
+            createdAt: inMs(-1_000),
+          },
+        }),
+        runBuy,
+        runRenew,
+        runReset,
+      }),
+      z.ZodError,
+      label,
+    )
+    assert.equal(runBuy.mock.callCount(), 0, `${label}: runBuy`)
+    assert.equal(runRenew.mock.callCount(), 0, `${label}: runRenew`)
+    assert.equal(runReset.mock.callCount(), 0, `${label}: runReset`)
+    assert.equal(readFileSync(resultsFile.path, 'utf8'), raw, `${label}: disk`)
+  }
+})
+
+test('legitimate null and absent result slots parse and dispatch cleanly', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'intent-empty-slots-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const resultsFile = dashboardIntentResults.withPath(join(dir, 'results.json'))
+  useIntentResultsFile(t, resultsFile)
+
+  // Explicit null slot: { "buy": null }
+  writeFileSync(resultsFile.path, JSON.stringify({ buy: null }))
+  const runBuyNull = t.mock.fn(async () => ({
+    paymentHash: ORDER_HASH,
+    targetNode: 'lnd' as const,
+    reused: false,
+  }))
+  const nullOutcomes = await processDashboardIntents({} as never, {
+    now: () => NOW,
+    readIntents: async () => ({
+      buy: {
+        id: 'buy-after-null',
+        kind: 'buy',
+        createdAt: inMs(-1_000),
+        serverId: 'eu-de',
+        duration: '1m',
+      },
+    }),
+    runBuy: runBuyNull,
+  })
+  assert.equal(runBuyNull.mock.callCount(), 1)
+  assert.equal(nullOutcomes.length, 1)
+  assert.equal(nullOutcomes[0].status, 'succeeded')
+  assert.equal((await resultsFile.read().once())?.buy?.id, 'buy-after-null')
+
+  // Absent slots: {}
+  writeFileSync(resultsFile.path, JSON.stringify({}))
+  const runBuyEmpty = t.mock.fn(async () => ({
+    paymentHash: ORDER_HASH,
+    targetNode: 'lnd' as const,
+    reused: false,
+  }))
+  const runRenewEmpty = t.mock.fn(async () => ({
+    paymentHash: RENEW_HASH,
+    targetNode: 'cln' as const,
+    reused: false,
+  }))
+  const runResetEmpty = t.mock.fn(async () => ({
+    paymentHash: RESET_HASH,
+    targetNode: 'eclair' as const,
+    reused: false,
+  }))
+  const emptyOutcomes = await processDashboardIntents({} as never, {
+    now: () => NOW,
+    readIntents: async () => ({
+      buy: {
+        id: 'buy-after-empty',
+        kind: 'buy',
+        createdAt: inMs(-1_000),
+        serverId: 'eu-de',
+        duration: '1m',
+      },
+      renew: {
+        id: 'renew-after-empty',
+        kind: 'renew',
+        createdAt: inMs(-1_000),
+        duration: '3m',
+      },
+      reset: {
+        id: 'reset-after-empty',
+        kind: 'reset',
+        createdAt: inMs(-1_000),
+      },
+    }),
+    runBuy: runBuyEmpty,
+    runRenew: runRenewEmpty,
+    runReset: runResetEmpty,
+  })
+  assert.equal(runBuyEmpty.mock.callCount(), 1)
+  assert.equal(runRenewEmpty.mock.callCount(), 1)
+  assert.equal(runResetEmpty.mock.callCount(), 1)
+  assert.equal(emptyOutcomes.length, 3)
+  const saved = await resultsFile.read().once()
+  assert.equal(saved?.buy?.id, 'buy-after-empty')
+  assert.equal(saved?.renew?.id, 'renew-after-empty')
+  assert.equal(saved?.reset?.id, 'reset-after-empty')
 })
 
 test('unsettledUntil protects unpaid records without a stored invoice and fails closed without a time', () => {

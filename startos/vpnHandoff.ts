@@ -9,21 +9,38 @@
  * the two would fight over one tunnel (handshake flapping, inbound delivered
  * to whichever node handshook last).
  *
- * Whether a node is off is read from the node itself: the current input of
- * its clearnet-vpn action (effects.action.getInput), the same value StartOS
- * compares a task against. Anything unreadable counts as on (fail closed).
- * Only a TunnelSats tunnel counts as on: our current key, a key we handed
- * out before (`handedOutKeys`, public keys only), or a tunnelsats.com
- * endpoint. Any other VPN is 'foreign' and left alone, even on a node we
- * track: the operator replaced our tunnel, and turning theirs off would cut
- * a VPN we never configured. Deciding by key rather than by the record keeps
- * both cases right: an older TunnelSats key behind a bare IP is still ours,
- * a replacement VPN never is.
+ * StartOS 0.4.3 enforces ActionAccess (default "user") on cross-service
+ * `effects.action.getInput` calls, and `clearnet-vpn` on lnd/cln/eclair is
+ * hidden with "user" access, so TunnelSats cannot read another service's
+ * `clearnet-vpn` input directly (doing so fails with RPC error 38). Instead,
+ * TunnelSats raises a recurring off-task (`when: { condition:
+ * 'input-not-matches', once: false }`, `input: buildOffTaskInput()`) under a
+ * dedicated replay ID (`clearnetVpnOffReplayId`, `<pkg>:clearnet-vpn:off`).
+ * StartOS evaluates the task host-side against the node's `clearnet-vpn`
+ * input (for both running and stopped nodes, without exposing WireGuard
+ * private keys) and stores `TaskEntry { task, active }` in TunnelSats's own
+ * task map. `effects.checkDependencies({ packageIds })` returns that task map
+ * once the node is in `currentDependencies`: `active: false` on a verified
+ * `:off` task confirms `config` is `null` ('off'). An active task may not have
+ * been evaluated yet and does not confirm the node's VPN state ('unknown').
  *
- * Limitation: a tunnel handed out before `handedOutKeys` existed is only
- * recognised by our current key or its endpoint host. TunnelSats configs use
- * tunnelsats.com hostnames, and no released build handed out clearnet-vpn
- * tunnels, so this only affects hand-edited or pre-release installs.
+ * On-tasks keep `<pkg>:clearnet-vpn` (`clearnetVpnReplayId`) while off-tasks
+ * use `<pkg>:clearnet-vpn:off` (`clearnetVpnOffReplayId`). Separate replay
+ * IDs prevent StartOS's `create_task` from inheriting a stale `active: false`
+ * from a satisfied on-task if a target node is temporarily uninitialized.
+ * Legacy off-tasks at `<pkg>:clearnet-vpn` are replaced under the dedicated
+ * `:off` ID before they count, because a legacy off-task could have inherited
+ * `active: false` from a satisfied on-task while the node was unavailable.
+ *
+ * Limitation: because StartOS evaluates `config === null` host-side without
+ * exposing the node's WireGuard config, and shipped `lnd`/`c-lightning`/
+ * `eclair` packages do not currently expose a read-only tunnel-identity
+ * status, the task-based reader cannot distinguish a non-TunnelSats ('foreign')
+ * VPN from a TunnelSats tunnel on a checked node. Once `vpn-handoff.json`
+ * exists, only nodes TunnelSats tracks in `activeTarget` / `pendingOff` are
+ * checked. `handedOutKeys` continues to be persisted in `vpn-handoff.json` for
+ * schema backward compatibility, and `readNodeVpnState` / 'foreign' remain
+ * supported by the planner if a read-only identity status is added upstream.
  *
  * StartOS does not reap tasks that are not re-raised, and it hides tasks on
  * packages that are not current dependencies, so every node that still owes
@@ -35,9 +52,11 @@
  * caller watches those nodes' status, so accepting the off-task on a running
  * node (which restarts it) re-runs the planner and releases the on-task.
  * StartOS offers no change notification for action input, so an off-task
- * accepted on a node that stays stopped changes nothing the status watch
- * sees. For that case a TunnelSats health check polls pending nodes
- * (runHandoffRecheck) and requests a re-run once one of them is off.
+ * accepted on a node that stays stopped (or an off-task that immediately
+ * evaluates to `active: false` on a fresh multi-node install) changes nothing
+ * the status watch sees. For that case a TunnelSats health check polls
+ * pending nodes (runHandoffRecheck) and requests a re-run once one of them is
+ * off.
  *
  * Without a handoff record (fresh install, upgrade from a build that had
  * none, unreadable file) every installed node other than the target is
@@ -58,6 +77,15 @@ export const CLEARNET_VPN_ACTION_ID = 'clearnet-vpn'
 
 export function clearnetVpnReplayId(packageId: PackageId): string {
   return `${packageId}:${CLEARNET_VPN_ACTION_ID}`
+}
+
+/**
+ * Distinct replay ID for clearnet-vpn off-tasks so `create_task` cannot
+ * inherit a stale `active: false` from a satisfied on-task at
+ * `clearnetVpnReplayId(packageId)` when a node is temporarily uninitialized.
+ */
+export function clearnetVpnOffReplayId(packageId: PackageId): string {
+  return `${packageId}:${CLEARNET_VPN_ACTION_ID}:off`
 }
 
 export interface VpnHandoffState {
@@ -110,9 +138,9 @@ export interface DesiredVpn {
 }
 
 /**
- * A node's clearnet-vpn state as read from its action input: 'on' is a
- * TunnelSats tunnel, 'foreign' a VPN TunnelSats did not configure (never
- * ours to turn off), 'unknown' unreadable (treated as on).
+ * A node's clearnet-vpn state: 'off' means `config` is null, 'on' means a VPN
+ * is configured, 'foreign' a non-TunnelSats VPN when config inspection is
+ * available, and 'unknown' missing/unverified/unreadable (treated as on).
  */
 export type NodeVpnState = 'on' | 'off' | 'foreign' | 'unknown'
 
@@ -310,8 +338,91 @@ export function isTunnelsatsTunnel(
 }
 
 /**
- * A node's clearnet-vpn state from its current action input
- * (`{ config, announce }`). Unreadable or unexpected input is unknown.
+ * Minimal structural shape of a StartOS `TaskEntry` returned by
+ * `effects.checkDependencies({ packageIds })`.
+ */
+export interface ClearnetVpnTaskEntry {
+  active: boolean
+  task?: {
+    packageId?: string
+    actionId?: string
+    when?: {
+      condition?: string
+      once?: boolean
+    } | null
+    input?: {
+      kind?: string
+      accept?: readonly unknown[] | null
+      set?: Record<string, unknown> | null
+    } | null
+  } | null
+}
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v)
+}
+
+/**
+ * Verifies that a StartOS task entry is a recurring TunnelSats clearnet-vpn
+ * off-task for `packageId` (`set.config === null` and a non-empty `accept`
+ * list where every entry requires `config: null`). Rejects on-tasks, other
+ * actions/packages, one-shot triggers, and permissive `accept` entries so a
+ * satisfied on-task (`active: false`) can never be mistaken for `'off'`.
+ */
+export function isOffTaskEntry(
+  packageId: PackageId,
+  entry: ClearnetVpnTaskEntry | null | undefined,
+): entry is ClearnetVpnTaskEntry {
+  if (!isPlainRecord(entry) || typeof entry.active !== 'boolean') return false
+  const task = entry.task
+  if (!isPlainRecord(task)) return false
+  if (task.packageId !== packageId) return false
+  if (task.actionId !== CLEARNET_VPN_ACTION_ID) return false
+  if (!isPlainRecord(task.when)) return false
+  if (task.when.condition !== 'input-not-matches') return false
+  if (task.when.once !== false && task.when.once !== undefined) return false
+  const input = task.input
+  if (!isPlainRecord(input) || input.kind !== 'partial') return false
+  if (!isPlainRecord(input.set)) return false
+  if (!('config' in input.set) || input.set.config !== null) return false
+  if (!Array.isArray(input.accept) || input.accept.length === 0) return false
+  return input.accept.every(
+    (candidate) =>
+      isPlainRecord(candidate) &&
+      'config' in candidate &&
+      candidate.config === null,
+  )
+}
+
+/**
+ * Confirms whether a node's clearnet-vpn is off from TunnelSats's own
+ * dedicated `:off` task in `effects.checkDependencies` results.
+ *
+ * Legacy `<pkg>:clearnet-vpn` off-tasks are intentionally ignored so they are
+ * re-evaluated under `<pkg>:clearnet-vpn:off` first: under 1.0.0:2/1.0.0:3 a
+ * legacy off-task could inherit `active: false` from a satisfied on-task if
+ * the node was unavailable when created.
+ */
+export function readNodeVpnStateFromTasks(
+  packageId: PackageId,
+  tasks:
+    | Readonly<Record<string, ClearnetVpnTaskEntry | null | undefined>>
+    | null
+    | undefined,
+): 'off' | 'unknown' {
+  if (!isPlainRecord(tasks)) return 'unknown'
+  const offKey = clearnetVpnOffReplayId(packageId)
+  if (!Object.prototype.hasOwnProperty.call(tasks, offKey)) return 'unknown'
+  const entry = tasks[offKey]
+  return isOffTaskEntry(packageId, entry) && entry.active === false
+    ? 'off'
+    : 'unknown'
+}
+
+/**
+ * A node's clearnet-vpn state from its raw action input
+ * (`{ config, announce }`), kept for direct input inspection and tests.
+ * Unreadable or unexpected input is unknown.
  */
 export function readNodeVpnState(
   value: Record<string, unknown> | null | undefined,
@@ -506,7 +617,7 @@ export function handoffProgress(
 export interface HandoffRecheckOps {
   readState: () => Promise<VpnHandoffState | null>
   readInstalled: () => Promise<readonly string[]>
-  /** `state` carries the handed-out keys ownership is decided by. */
+  /** Reads the clearnet-vpn state of each installed pending node. */
   readNodeVpn: (
     nodes: readonly PackageId[],
     state: VpnHandoffState,
